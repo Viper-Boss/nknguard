@@ -80,11 +80,10 @@ jobs:
           go build -tags "nknsdk libp2pdht" -trimpath \
             -ldflags "-s -w -H=windowsgui -X main.guiBuild=1 -X github.com/Viper-Boss/nknguard/internal/app.Version=$version" \
             -o NKNGuard-Windows.exe ./cmd/nknguard
-          mkdir -p pkg
-          cp NKNGuard-Windows.exe LICENSE NOTICE pkg/
-          mkdir -p pkg/deps
-          cp packaging/windows/deps/*.msi pkg/deps/
-          cd pkg && 7z a ../NKNGuard-Windows-x86_64-preview.zip .
+          mkdir -p dist/portable/deps
+          cp NKNGuard-Windows.exe LICENSE NOTICE dist/portable/
+          cp packaging/windows/deps/*.msi dist/portable/deps/
+          cd dist/portable && 7z a ../../NKNGuard-Windows-x86_64-preview.zip .
       - name: installer
         shell: pwsh
         run: |
