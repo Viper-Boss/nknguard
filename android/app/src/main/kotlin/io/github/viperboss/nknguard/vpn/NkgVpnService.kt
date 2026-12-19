@@ -119,6 +119,12 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
             .setMtu(prepared.getInt("mtu"))
             .addDisallowedApplication(packageName)
             .setConfigureIntent(mainIntent())
+        prepared.optJSONArray("subnet_routes")?.let { routes ->
+            for (index in 0 until routes.length()) {
+                val prefix = routes.getString(index).split("/")
+                builder.addRoute(prefix[0], prefix[1].toInt())
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Follow the underlying network's metering instead of marking
             // the whole phone metered.

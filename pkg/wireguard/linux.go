@@ -38,6 +38,7 @@ type LinuxManager struct {
 	current  InterfaceConfig
 	applied  bool
 	isolated bool
+	grants   []SubnetGrant
 	lastErr  string
 }
 
@@ -236,6 +237,9 @@ func renderConf(privateKey string, cfg InterfaceConfig) (string, error) {
 func (m *LinuxManager) AddPeer(ctx context.Context, peer PeerConfig) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := checkSubnetPeer(peer, m.grants); err != nil {
+		return err
+	}
 	if err := m.addPeerLocked(ctx, m.ifaceName, peer); err != nil {
 		return err
 	}
@@ -371,6 +375,17 @@ func (m *LinuxManager) Down(ctx context.Context) error {
 		return err
 	}
 	return m.clearIsolationLocked(ctx)
+}
+
+func (m *LinuxManager) SetClientSubnets(ctx context.Context, routes []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, route := range routes {
+		if _, err := m.runner.Run(ctx, "ip", "-4", "route", "add", route, "dev", m.ifaceName); err != nil {
+			return fmt.Errorf("无法安装子网路由 %s: %w", route, err)
+		}
+	}
+	return nil
 }
 
 // keystoreAdapter lets an *identity.Keystore satisfy the Keystore interface

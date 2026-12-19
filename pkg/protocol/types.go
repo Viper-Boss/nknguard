@@ -65,6 +65,12 @@ type PairApproval struct {
 	InviteToken string `json:"invite_token"`
 }
 
+// CredentialUpdate travels only over the encrypted, paired NKN channel.
+type CredentialUpdate struct {
+	ConnectionID string `json:"connection_id"`
+	Secret       string `json:"secret"`
+}
+
 // PeerInfo carries the sender's own signed peer record. It is the one message
 // a node accepts from a device it has not admitted yet, because the payload is
 // its own proof: the record is signed by the sender's root key and carries the

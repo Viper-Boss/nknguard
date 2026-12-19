@@ -25,11 +25,14 @@ class NatGaugeView(context: Context) : View(context) {
     private var label = "尚未测定"
     private var detail = "连接后自动探测"
     private var state = "unknown"
+    private var cachedAt = 0L
     private var animator: ValueAnimator? = null
 
-    fun update(behaviour: String) {
+    fun update(behaviour: String, measuredAtIfCached: Long = 0L) {
         val key = behaviour.takeIf { it in setOf("open", "endpoint-independent", "address-dependent") } ?: "unknown"
-        if (key == state) return
+        val changed = key != state
+        if (!changed && cachedAt == measuredAtIfCached) return
+        cachedAt = measuredAtIfCached
         state = key
         val target: Float
         when (key) {
@@ -38,7 +41,12 @@ class NatGaugeView(context: Context) : View(context) {
             "address-dependent" -> { target = -72f; label = "映射随目标变化"; detail = "对称型映射特征 · 直连较难"; needleColor = colors[3] }
             else -> { target = 0f; label = "尚未测定"; detail = "连接后自动探测"; needleColor = Color.parseColor("#7E91A9") }
         }
+        if (cachedAt > 0 && key != "unknown") {
+            val stamp = android.text.format.DateFormat.format("HH:mm:ss", cachedAt * 1000)
+            detail = "上次 $stamp · 等待复测"
+        }
         contentDescription = "NAT 映射条件：$label。$detail。入站过滤尚未测量。"
+        if (!changed) { invalidate(); return }
         animator?.cancel()
         if (isShown && Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0) {
             animator = ValueAnimator.ofFloat(angle, target).apply {

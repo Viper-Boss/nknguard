@@ -76,7 +76,7 @@ NAS 端新增行为：对持有有效成员证明、签名与时效均合法、�
 
 ## 构建
 
-需要 Go 1.25.7、JDK 17、Android SDK（compileSdk 35）。不需要 NDK。
+需要 Go 1.27.5、JDK 17、Android SDK（compileSdk 35）。不需要 NDK。
 
 ```sh
 cd android

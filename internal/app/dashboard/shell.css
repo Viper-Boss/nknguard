@@ -204,3 +204,24 @@ td b { color: #d1dfec; font-weight: 500; }
 
 .icon-sprite{position:absolute;overflow:hidden}
 .net-usage-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;color:#91a9bf;font-size:12px}.net-usage-actions .secondary-button{flex-shrink:0;padding:8px 14px}
+
+#subnet-routes {
+  width: 100%;
+  min-height: 108px;
+  padding: 12px 14px;
+  resize: vertical;
+  color: var(--text);
+  background: #0d1726;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font: 14px/1.6 ui-monospace, monospace;
+}
+#subnet-routes:focus-visible { outline: 2px solid #83d9c9; outline-offset: 2px; }
+#subnet-form .button-row { display: flex; gap: 10px; flex-wrap: wrap; }
+#subnet-result { min-height: 1.4em; margin: 0; color: #a6bed6; overflow-wrap: anywhere; }
+
+.subnet-access { min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; color: #a6bed6; }
+.subnet-access legend { padding: 0 6px; }
+#subnet-devices label { display: flex; flex-direction: row; gap: 12px; align-items: center; padding: 10px 0; overflow-wrap: anywhere; }
+#subnet-devices input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: #83d9c9; }
+#rotate-form button { justify-self: start; }

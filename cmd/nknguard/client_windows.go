@@ -73,6 +73,9 @@ func (w *clientWindow) snapshot() map[string]any {
 		result["paired"] = true
 		result["device_id"] = current.DeviceID
 		result["network_id"] = current.NetworkID
+		if routes, loadErr := state.New(cfg.Paths.StateDir).LoadSubnets(current.NetworkID, current.DeviceID); loadErr == nil {
+			result["subnet_routes"] = strings.Join(routes, "、")
+		}
 		if len(cfg.Discovery.StaticPeers) > 0 {
 			result["nas_address"] = cfg.Discovery.StaticPeers[0]
 		}

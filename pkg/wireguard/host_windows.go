@@ -258,6 +258,19 @@ func (m *WindowsManager) AddPeer(ctx context.Context, peer PeerConfig) error {
 	return nil
 }
 
+func (m *WindowsManager) SetClientSubnets(ctx context.Context, routes []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, route := range routes {
+		_, err := m.runner.Run(ctx, "netsh.exe", "interface", "ipv4", "add", "route",
+			"prefix="+route, "interface="+m.name, "store=active")
+		if err != nil {
+			return fmt.Errorf("无法安装子网路由 %s: %w", route, err)
+		}
+	}
+	return nil
+}
+
 func (m *WindowsManager) UpdateEndpoint(ctx context.Context, publicKey, endpoint string) error {
 	if publicKey == "" || endpoint == "" {
 		return errors.New("wireguard: endpoint and public key required")

@@ -44,7 +44,7 @@ func NewWithPolicy(ctx context.Context, secondary signaling.Transport, source re
 		inbound: make(chan signaling.Inbound, 128), ready: make(chan struct{}), ctx: ctx, cancel: cancel,
 		policy: policy, now: time.Now, unavailableSince: time.Now()}
 	if secondary != nil {
-		go h.pump(secondary)
+		go h.pump(secondary, true)
 	}
 	return h
 }
@@ -66,11 +66,11 @@ func (h *Hub) Attach(primary signaling.Transport, data relay.Relay, source rende
 	}
 	h.attached = true
 	close(h.ready)
-	go h.pump(primary)
+	go h.pump(primary, false)
 	return nil
 }
 
-func (h *Hub) pump(t signaling.Transport) {
+func (h *Hub) pump(t signaling.Transport, secondary bool) {
 	for {
 		select {
 		case <-h.ctx.Done():
@@ -79,6 +79,7 @@ func (h *Hub) pump(t signaling.Transport) {
 			if !ok {
 				return
 			}
+			value.ViaSecondary = secondary
 			select {
 			case h.inbound <- value:
 			case <-h.ctx.Done():
@@ -114,8 +115,12 @@ func (h *Hub) Send(ctx context.Context, id string, envelope protocol.Envelope) e
 	h.mu.RLock()
 	primary, secondary := h.primary, h.secondary
 	h.mu.RUnlock()
-	// DHT remains warm, but carries control only after a sustained NKN outage.
-	if h.DiscoveryFallbackActive() && secondary != nil {
+	// Peers can cross the failover threshold at different times. An ICE
+	// offer received on the fallback path needs its answer on that path
+	// even when this side's primary is still healthy.
+	reply := envelope.Type == protocol.TypeICEAnswer && signaling.SecondaryOfferFrom(ctx, id)
+	triedSecondary := secondary != nil && (reply || h.DiscoveryFallbackActive())
+	if triedSecondary {
 		fast, cancel := context.WithTimeout(ctx, 2*time.Second)
 		err := secondary.Send(fast, id, envelope)
 		cancel()
@@ -130,7 +135,7 @@ func (h *Hub) Send(ctx context.Context, id string, envelope protocol.Envelope) e
 	defer cancel()
 	err := primary.Send(bounded, id, envelope)
 	h.notePrimaryResult(ctx, err)
-	if err != nil && ctx.Err() == nil && h.DiscoveryFallbackActive() && secondary != nil {
+	if err != nil && !triedSecondary && ctx.Err() == nil && h.DiscoveryFallbackActive() && secondary != nil {
 		fast, stop := context.WithTimeout(ctx, 2*time.Second)
 		defer stop()
 		return secondary.Send(fast, id, envelope)

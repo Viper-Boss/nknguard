@@ -27,6 +27,8 @@ var ErrUnknownPeer = errors.New("signaling: no transport address for device")
 type Inbound struct {
 	Envelope protocol.Envelope
 	Source   string
+	// Set by the local hub, never by a wire envelope.
+	ViaSecondary bool `json:"-"`
 }
 
 // Transport moves envelopes. Implementations must be safe for concurrent use.
@@ -75,6 +77,14 @@ type Dispatcher struct {
 type Handler func(ctx context.Context, envelope protocol.Envelope) error
 
 type sourceContextKey struct{}
+type secondaryOfferKey struct{}
+
+// SecondaryOfferFrom is scoped to one verified ICE offer, not a persistent
+// route preference. The answer must be addressed to the same device.
+func SecondaryOfferFrom(ctx context.Context, deviceID string) bool {
+	sender, _ := ctx.Value(secondaryOfferKey{}).(string)
+	return sender != "" && sender == deviceID
+}
 
 // Source reports the transport address the current message arrived from. It
 // is untrusted metadata; handlers may use it to bind a reply address to the
@@ -125,6 +135,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, inbound Inbound) error {
 	if !ok {
 		d.reject(inbound, ErrNoHandler)
 		return ErrNoHandler
+	}
+	if inbound.ViaSecondary && inbound.Envelope.Type == protocol.TypeICEOffer {
+		ctx = context.WithValue(ctx, secondaryOfferKey{}, inbound.Envelope.FromDeviceID)
 	}
 	if err := handler(context.WithValue(ctx, sourceContextKey{}, inbound.Source), inbound.Envelope); err != nil {
 		d.reject(inbound, err)

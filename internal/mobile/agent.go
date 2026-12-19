@@ -263,6 +263,14 @@ func (a *Agent) handle(ctx context.Context, request Request) (any, error) {
 		return map[string]bool{"cancelled": true}, nil
 	case "prepare":
 		return a.prepare()
+	case "subnets":
+		args, err := decode[struct {
+			Routes *string `json:"routes"`
+		}](request.Args)
+		if err != nil {
+			return nil, err
+		}
+		return a.subnetSettings(args.Routes)
 	case "connect":
 		args, err := decode[struct {
 			Token string `json:"token"`

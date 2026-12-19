@@ -269,6 +269,7 @@ func (u *clientUI) create() error {
 	u.installWG = u.newButton("安装 WireGuard", false, 140, func() { u.w.installDependency() })
 	export := u.newButton("导出诊断", false, 108, u.exportDiagnostics)
 	checkUpdate := u.newButton("检查更新", false, 108, u.checkUpdate)
+	subnets := u.newButton("子网路由", false, 108, u.editSubnets)
 
 	err := ui.MainWindow{
 		AssignTo:   &u.mw,
@@ -310,6 +311,7 @@ func (u *clientUI) create() error {
 					),
 					card("设备身份",
 						muted("核对 NKN 地址的首尾字符，确认连接的是自己的 NAS。"),
+						row(subnets.decl()),
 						ui.Composite{
 							Layout: ui.Grid{Columns: 3, MarginsZero: true, Spacing: 8},
 							Children: []ui.Widget{
@@ -662,6 +664,42 @@ func (b *flatButton) paint(canvas *walk.Canvas, _ walk.Rectangle) error {
 
 // ---- actions ------------------------------------------------------------------
 
+func (u *clientUI) editSubnets() {
+	routes, err := clientSubnets(u.w.globals, nil, io.Discard)
+	if err != nil {
+		walk.MsgBox(u.mw, "子网路由", err.Error(), walk.MsgBoxIconInformation)
+		return
+	}
+	var dialog *walk.Dialog
+	var input *walk.TextEdit
+	_, err = (ui.Dialog{
+		AssignTo: &dialog, Title: "子网路由", MinSize: ui.Size{Width: 430, Height: 235},
+		Layout: ui.VBox{},
+		Children: []ui.Widget{
+			ui.Label{Text: "输入 NAS 已共享的 IPv4 网段，每行一条。留空关闭。"},
+			ui.TextEdit{AssignTo: &input, Text: strings.Join(routes, "\r\n"), MinSize: ui.Size{Height: 84}},
+			ui.Composite{Layout: ui.HBox{MarginsZero: true}, Children: []ui.Widget{
+				ui.HSpacer{},
+				ui.PushButton{Text: "取消", OnClicked: func() { dialog.Cancel() }},
+				ui.PushButton{Text: "保存", OnClicked: func() {
+					args := strings.Fields(input.Text())
+					if len(args) == 0 {
+						args = []string{"--clear"}
+					}
+					if _, err := clientSubnets(u.w.globals, args, io.Discard); err != nil {
+						walk.MsgBox(dialog, "无法保存", err.Error(), walk.MsgBoxIconWarning)
+						return
+					}
+					dialog.Accept()
+				}},
+			}},
+		},
+	}).Run(u.mw)
+	if err != nil {
+		walk.MsgBox(u.mw, "子网路由", err.Error(), walk.MsgBoxIconWarning)
+	}
+}
+
 func (u *clientUI) onConnect() {
 	u.connect.SetEnabled(false)
 	go func() {
@@ -857,7 +895,10 @@ func (u *clientUI) render(state map[string]any) {
 	setText(u.localAddress, orDefault(stateText(state, "local_nkn_address"), "连接后显示"))
 	setText(u.virtualIP, orDash(stateText(state, "virtual_ip")))
 	setText(u.nasIP, orDash(stateText(state, "nas_ip")))
-	scope := "接管网段：" + orDash(stateText(state, "route_cidr")) + "；仅允许 NAS " + orDash(stateText(state, "allowed_cidr"))
+	scope := "NAS 地址 " + orDash(stateText(state, "allowed_cidr"))
+	if routes := stateText(state, "subnet_routes"); routes != "" {
+		scope += " · 子网 " + routes
+	}
 	if stateText(state, "path") == "nkn-relay" {
 		scope += "；后台自动重试直连（最长间隔 2 分钟）"
 	}

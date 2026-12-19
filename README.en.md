@@ -204,7 +204,7 @@ vps-eu    10.88.3.200  nkn-relay   RELAY   127.0.0.1:41822      4s ago
 | Source | Setup | Trade-off |
 | --- | --- | --- |
 | **NKN topic** (`nkn_topic: true`, default) | none | The topic name derives from the join secret; its subscriber list is public to anyone who knows it |
-| **Private DHT** (`dht: true`, build tag `libp2pdht`) | bootstrap peers, or mDNS on a LAN | Project-private Kademlia, never the public IPFS DHT |
+| **Private DHT** (`dht: true`, build tag `libp2pdht`) | bootstrap peers, or mDNS on a LAN | Private peer discovery with encrypted, short-lived neighbor replicas |
 | **Static peers** (`static_peers:`) | list each other's NKN address | Nothing public at all |
 
 Whatever the source, a tunnel is built only for a device whose signed record verifies, whose membership proof matches and which the NAS has approved.
@@ -224,7 +224,7 @@ Stated plainly, because networking software that over-promises is worse than use
 - **Not every NAT can be traversed.** Two peers both behind symmetric NAT will almost always be relayed. `nknguard doctor` tells you which case you are in.
 - **The relay is slow.** It rides NKN sessions — a fallback, not a data plane.
 - **UPnP cannot bypass upstream CGNAT.** Unsupported routers or blocked UDP still need ICE or relay. See [ICE + NKN](docs/ICE-NKN.md).
-- **Membership proofs still use a shared secret.** The NAS enforces an approved-device list and can revoke single devices; recreate network credentials if the secret or a device key leaks. Automated rotation is not implemented.
+- **Membership proofs still use a shared secret.** The NAS enforces an approved-device list and can revoke single devices; upgrade trusted clients, revoke compromised devices and rotate the join credential in Security settings.
 - **Preview clients.** IPv4 virtual addresses over IPv4/IPv6 transport. Android saves multiple NAS profiles but connects to one at a time; no automatic boot connection yet.
 - **Usage statistics are public.** Each running device automatically publishes an anonymous key on three public NKN topics once a day; the NKN node it talks to sees its IP address. Anyone can subscribe to the topics, so the counts are indicative.
 - **Not anonymous.** WireGuard endpoints reveal IP addresses to peers, NKN addresses are linkable over time, and STUN servers see your public address.
@@ -243,7 +243,7 @@ go build -tags "nknsdk libp2pdht" ./cmd/nknguard  # full binary
 cd android && ./gradlew assembleDebug             # Android (JDK 17 + Android SDK, no NDK)
 ```
 
-Requires Go ≥ 1.25.7. A binary built without `nknsdk` can `init`, `join` and `doctor`, and refuses `up` with an explanation. See [docs/BUILD.md](docs/BUILD.md).
+Requires Go ≥ 1.27.5. A binary built without `nknsdk` can `init`, `join` and `doctor`, and refuses `up` with an explanation. See [docs/BUILD.md](docs/BUILD.md).
 
 ## Contributors
 

@@ -205,7 +205,7 @@ vps-eu    10.88.3.200  nkn-relay   RELAY   127.0.0.1:41822      4s ago
 | 方式 | 配置 | 代价 |
 | --- | --- | --- |
 | **NKN 主题**（默认开启） | 无需配置 | 主题名由入网密钥派生；订阅者列表公开，知道主题名的人能看到有哪些 NKN 地址 |
-| **私有 DHT**（`libp2pdht` 构建标签） | 引导节点，或局域网 mDNS | 项目私有 Kademlia，绝不加入公共 IPFS DHT |
+| **私有 DHT**（`libp2pdht` 构建标签） | 引导节点，或局域网 mDNS | 加密邻居发现与限时副本，不加入公共 IPFS DHT |
 | **静态对端**（`static_peers`） | 互相填写对方 NKN 地址 | 完全不公开任何信息 |
 
 无论来源如何，只有签名有效、入网证明匹配、且在 NAS 批准名单中的设备才能建立隧道。
@@ -223,7 +223,7 @@ nkn:
 - **不是所有 NAT 都能穿透。** 双方都在对称型 NAT 后面时几乎一定走中继。`nknguard doctor` 会告诉你属于哪种情况。
 - **中继很慢。** 走 NKN 会话，吞吐远低于直连，只是兜底。
 - **内核 WireGuard 独占 UDP 端口**，公网端口根据探测 socket 推断（假设 NAT 保持端口不变）。大多数家用路由器成立，部分不成立，见 [NAT 穿透](docs/NAT_TRAVERSAL.md)。
-- **成员证明仍基于共享密钥。** NAS 按批准名单执行单设备撤销；若共享密钥或设备私钥泄露，需要重建网络凭证，自动轮换尚未实现。
+- **成员证明仍基于共享密钥。** 如有设备丢失或密钥泄露，先撤销相关设备，再在「安全设置」轮换加入凭据。请先升级受信任的客户端，详见[子网授权与轮换](docs/SUBNETS.md)。
 - **客户端是预览版。** Windows 版为原生窗口，安装器会自动补齐缺失的官方 WireGuard；便携版可在客户端安装随附依赖。 仅 IPv4 覆盖网络；Android 可保存多台 NAS 的独立配对，一次连接一台，暂未加入开机自启。
 - **使用人数统计是公开的。** 每台运行设备每天自动在三个公开 NKN 主题上登记一个匿名公钥，提交时 NKN 节点能看到连接 IP；任何人都能向这些主题提交订阅，人数仅供参考。
 - **不匿名。** WireGuard 端点会向对端暴露 IP，NKN 地址可被长期关联，STUN 服务器能看到你的公网地址。
@@ -242,7 +242,7 @@ go build -tags "nknsdk libp2pdht" ./cmd/nknguard  # 完整版
 cd android && ./gradlew assembleDebug             # Android（JDK 17 + Android SDK，不需要 NDK）
 ```
 
-需要 Go ≥ 1.25.7。不带 `nknsdk` 标签的程序可以 `init`、`join`、`doctor`，但拒绝 `up`。详见 [docs/BUILD.md](docs/BUILD.md)。
+需要 Go ≥ 1.27.5。不带 `nknsdk` 标签的程序可以 `init`、`join`、`doctor`，但拒绝 `up`。详见 [docs/BUILD.md](docs/BUILD.md)。
 
 ## 开发贡献
 

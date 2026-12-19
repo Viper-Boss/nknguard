@@ -31,6 +31,9 @@ func (r *policyRunner) Run(_ context.Context, tool string, args ...string) (stri
 		}
 		return "", nil
 	}
+	if args[2] == "-t" && args[4] == "-S" {
+		return "", absentRule{}
+	}
 	start := 4
 	if args[2] == "-I" {
 		start = 5

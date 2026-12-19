@@ -141,7 +141,7 @@ func testPasswordFile(t *testing.T, dir string) string {
 func TestDaemonCommandsWithoutDaemon(t *testing.T) {
 	dir := t.TempDir()
 	var out, errOut bytes.Buffer
-	code := run([]string{"--socket", filepath.Join(dir, "none.sock"), "status"}, &out, &errOut)
+	code := run([]string{"--config", filepath.Join(dir, "none.yaml"), "--socket", filepath.Join(dir, "none.sock"), "status"}, &out, &errOut)
 	if code == 0 || !strings.Contains(errOut.String(), "not running") {
 		t.Fatalf("status with no daemon: %d %q", code, errOut.String())
 	}

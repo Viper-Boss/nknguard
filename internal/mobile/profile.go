@@ -58,7 +58,7 @@ func saveProfile(dir string, profile Profile) error {
 }
 
 func removeState(dir string) error {
-	for _, name := range []string{profileFile, "membership.json", "peers.json", "links.json"} {
+	for _, name := range []string{profileFile, "membership.json", "peers.json", "links.json", "subnets.json"} {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

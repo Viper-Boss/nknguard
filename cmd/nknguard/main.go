@@ -56,6 +56,7 @@ Usage:
   nknguard doctor                               check this host and the running node
   nknguard diagnostics export [-o file]         redacted bundle for a bug report
   nknguard config                               print the effective configuration
+  nknguard subnets [CIDR ... | --clear]         view or configure paired NAS subnet routes
   nknguard version
 
 Global flags (before the command):
@@ -164,6 +165,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdDiagnostics(g, rest, stdout)
 	case "config":
 		err = cmdConfig(g, stdout)
+	case "subnets":
+		_, err = clientSubnets(g, rest, stdout)
 	case "version":
 		nkn, dht := app.BuildFeatures()
 		fmt.Fprintf(stdout, "nknguard %s (nkn=%t dht=%t)\n", app.Version, nkn, dht)
@@ -215,7 +218,29 @@ func writeConfig(g globals, cfg config.Config, networkID string) error {
 	if err := os.MkdirAll(filepath.Dir(g.configPath), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(g.configPath, []byte(cfg.Render()), 0o644)
+	// Create privately even when the previous version used 0644. Replacing
+	// the file also avoids truncating a working config on a failed write.
+	if old, err := os.Lstat(g.configPath); err == nil && !old.Mode().IsRegular() {
+		return fmt.Errorf("config: refusing to replace a non-regular file at %s", g.configPath)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(g.configPath), ".nknguard-config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.WriteString(cfg.Render())
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), g.configPath)
 }
 
 func cmdInit(g globals, args []string, stdout, stderr io.Writer) error {
@@ -549,6 +574,10 @@ func cmdUp(g globals, stderr io.Writer) error {
 	}
 	if !exists {
 		return fmt.Errorf("%s does not exist — run `nknguard init` or `nknguard join` first", g.configPath)
+	}
+	if err := secureExistingConfig(g.configPath); err != nil {
+		// A user-managed, read-only configuration should still start.
+		fmt.Fprintf(stderr, "warning: could not restrict configuration permissions: %v\n", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

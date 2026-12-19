@@ -34,10 +34,13 @@ func (m *LinuxManager) SetNASOnlyPolicy(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return m.clearSubnetPolicyLocked(ctx)
 }
 
 func (m *LinuxManager) clearIsolationLocked(ctx context.Context) error {
+	if err := m.clearSubnetPolicyLocked(ctx); err != nil {
+		return err
+	}
 	var result error
 	for _, tool := range []string{"iptables", "ip6tables"} {
 		// A cleanup command has a new manager, but rules from a stopped or

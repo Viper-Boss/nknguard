@@ -65,6 +65,23 @@ func (c *Controller) notePublication(id string, record discovery.PeerRecord, now
 	c.publications[id] = previous
 }
 
+// A clock correction can invalidate a signature without changing the record
+// content. Refresh only live paths, respecting approval and connection leases.
+// Outstanding connection requests already have their own bounded retries.
+func (c *Controller) refreshLiveRecords(ctx context.Context, record discovery.PeerRecord) {
+	sent := 0
+	for _, peer := range c.Peers() {
+		if peer.Path == PathNone {
+			continue
+		}
+		_ = c.publishToPeer(ctx, peer.DeviceID, record, true)
+		sent++
+		if sent >= maxRecordPushes {
+			return
+		}
+	}
+}
+
 func (c *Controller) publishToPeer(ctx context.Context, id string, record discovery.PeerRecord, force bool) error {
 	peer, ok := c.lookupPeer(id)
 	if !ok || peer.Revoked() || !c.Authorized(id) {

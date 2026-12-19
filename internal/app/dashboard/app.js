@@ -41,7 +41,8 @@ function toast(message) {
 function changeView(name) {
   document.querySelectorAll('.view').forEach(element => element.classList.toggle('active', element.id === name));
   document.querySelectorAll('.nav-item').forEach(element => element.classList.toggle('active', element.dataset.view === name));
-  setText('page-title', ({overview:'连接总览',devices:'设备列表',pairing:'配对与授权',paths:'链路状态',logs:'运行日志',security:'安全设置',updates:'系统更新',support:'赞赏作者'})[name]);
+  setText('page-title', ({overview:'连接总览',devices:'设备列表',pairing:'配对与授权',paths:'链路状态',subnets:'子网路由',logs:'运行日志',security:'安全设置',updates:'系统更新',support:'赞赏作者'})[name]);
+  if (name === 'subnets') window.dispatchEvent(new Event('nknguard-subnets-view'));
   if (name === 'logs') refreshLogs();
   if (name === 'pairing') refreshPairState();
 }
@@ -110,7 +111,8 @@ function render(status) {
   setText('direct-count', direct);
   setText('relay-count', relay);
   setText('nat-state', natLabel(status.nat_behaviour));
-  setText('nat-note', natHint(status.nat_behaviour));
+  const measured = status.nat_measured_at > 0 ? new Date(status.nat_measured_at * 1000).toLocaleTimeString('zh-CN', {hour12:false}) : '';
+  setText('nat-note', status.nat_cached ? `上次有效探测 ${measured} · 等待复测` : natHint(status.nat_behaviour));
   setText('hero-device-name', status.device_name || '我的飞牛 NAS');
   const nknVerified = status.nkn_connected === true;
   byId('nkn-sidebar-state').textContent = nknVerified ? 'NKN 已连接' : status.nkn_connection?.state === 'checking' ? '正在验证 NKN' : 'NKN 连接待恢复';
@@ -137,7 +139,7 @@ function render(status) {
   setText('detail-uptime', status.uptime);
   setText('detail-wg', status.wireguard?.state);
   setText('detail-port', status.wireguard?.listen_port);
-  setText('detail-nat', natLabel(status.nat_behaviour));
+  setText('detail-nat', natLabel(status.nat_behaviour) + (measured ? ` · ${status.nat_cached ? '上次有效' : '测于'} ${measured}` : ''));
   setText('detail-punch', status.metrics?.punch_success);
   setText('detail-router-mapping', status.router_mapping?.message || '等待路由器映射检测');
   setText('detail-router-endpoint', status.router_mapping?.endpoint || '暂无公网映射');

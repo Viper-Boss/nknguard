@@ -1,18 +1,7 @@
 //go:build libp2pdht
 
-// Package dht is a Discovery backend on a private Kademlia DHT.
-//
-// It is NasSimHub's agent/internal/dht carried over: a libp2p host with a
-// persistent identity, Kademlia in server mode under a project-private
-// protocol prefix (never the public IPFS DHT), circuit relay disabled, mDNS for
-// zero-configuration LAN bootstrap, and a stream-handler allowlist enforced by
-// reading the mux back.
-//
-// What NKNGuard adds on top: records. Each node Provides a content id derived
-// from the network's rendezvous key, and serves its latest signed PeerRecord
-// on one stream protocol. Lookup finds providers and fetches their records.
-// Nothing fetched is trusted — the controller verifies every record — so a
-// hostile DHT participant can withhold or waste, but not redirect.
+// Package dht supplies private libp2p discovery using direct peers and
+// short-lived encrypted rendezvous replicas on connected neighbors.
 package dht
 
 import (
@@ -31,9 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ipfs/go-cid"
 	libp2p "github.com/libp2p/go-libp2p"
-	kaddht "github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -41,16 +28,10 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	mdns "github.com/libp2p/go-libp2p/p2p/discovery/mdns"
 	"github.com/multiformats/go-multiaddr"
-	"github.com/multiformats/go-multihash"
 
 	"github.com/Viper-Boss/nknguard/pkg/discovery"
 	"github.com/Viper-Boss/nknguard/pkg/signaling"
 )
-
-// ProtocolPrefix scopes every DHT protocol. With the library default a node
-// in server mode would join the public IPFS DHT and store records for the
-// whole world; under our own prefix it only ever talks to NKNGuard nodes.
-const ProtocolPrefix = "/nknguard"
 
 // RecordProtocol serves this node's signed peer record.
 const RecordProtocol = protocol.ID("/nknguard/record/1.0.0")
@@ -62,8 +43,7 @@ var allowedProtocols = []string{
 	"/ipfs/id/1.0.0",
 	"/ipfs/id/push/1.0.0",
 	"/ipfs/ping/1.0.0",
-	ProtocolPrefix + "/kad/1.0.0",
-	string(RecordProtocol),
+	string(RecordProtocol), string(indexProtocol),
 	string(PrivateRecordProtocol),
 	string(SignalProtocol),
 }
@@ -89,10 +69,9 @@ type Options struct {
 
 // Backend implements discovery.Discovery.
 type Backend struct {
+	index  map[peer.ID]replica
 	opts   Options
 	host   host.Host
-	kad    *kaddht.IpfsDHT
-	key    cid.Cid
 	mdns   io.Closer
 	cancel context.CancelFunc
 
@@ -128,24 +107,15 @@ func Open(ctx context.Context, opts Options) (*Backend, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dht: start host: %w", err)
 	}
-	mode := kaddht.ModeServer
-	if opts.ClientMode {
-		mode = kaddht.ModeClient
-	}
-	kad, err := kaddht.New(created, kaddht.Mode(mode), kaddht.ProtocolPrefix(ProtocolPrefix))
-	if err != nil {
-		_ = created.Close()
-		return nil, fmt.Errorf("dht: start kademlia: %w", err)
-	}
-	hash, err := multihash.Sum([]byte(opts.Rendezvous), multihash.SHA2_256, -1)
-	if err != nil {
-		_ = created.Close()
-		return nil, err
-	}
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	backend := &Backend{opts: opts, host: created, kad: kad, key: cid.NewCidV1(cid.Raw, hash), cancel: cancel,
+	backend := &Backend{opts: opts, host: created, index: make(map[peer.ID]replica), cancel: cancel,
 		bindings: make(map[string]peer.ID), publicPeers: make(map[peer.ID]bool), publicHints: make(map[peer.ID]bootstrapHint), dialing: make(map[peer.ID]bool), inbound: make(chan signaling.Inbound, 128), slots: make(chan struct{}, 16)}
-	created.SetStreamHandler(RecordProtocol, backend.serveRecord)
+	if !opts.ClientMode {
+		created.SetStreamHandler(indexProtocol, backend.serveIndex)
+	}
+	if opts.RecordAllowed == nil {
+		created.SetStreamHandler(RecordProtocol, backend.serveRecord)
+	}
 	created.SetStreamHandler(PrivateRecordProtocol, backend.servePrivateRecord)
 	created.SetStreamHandler(SignalProtocol, backend.serveSignal)
 	prune(created, opts.Logger)
@@ -158,7 +128,6 @@ func Open(ctx context.Context, opts Options) (*Backend, error) {
 			opts.Logger.Warn("LAN discovery unavailable", "component", "dht", "error", err)
 		}
 	}
-	_ = kad.Bootstrap(runCtx)
 	go backend.restoreBootstrapHints(runCtx)
 	for _, address := range opts.BootstrapPeers {
 		if info, err := parse(address); err == nil {
@@ -174,7 +143,14 @@ func Open(ctx context.Context, opts Options) (*Backend, error) {
 
 // DiscoveryStatus is local telemetry, never a count of the global network.
 func (b *Backend) DiscoveryStatus() (int, int) {
-	return len(b.host.Network().Peers()), b.kad.RoutingTable().Size()
+	neighbors := b.host.Network().Peers()
+	routes := 0
+	for _, id := range neighbors {
+		if supported, err := b.host.Peerstore().SupportsProtocols(id, indexProtocol, PrivateRecordProtocol); err == nil && len(supported) > 0 {
+			routes++
+		}
+	}
+	return len(neighbors), routes
 }
 
 // DiscoveryLANPeers counts each connected peer once, even with multiple links.
@@ -381,13 +357,12 @@ func (b *Backend) serveRecord(stream network.Stream) {
 	}
 }
 
-// Publish stores our record for the record protocol and (re)announces us as
-// a provider of the network's rendezvous key.
+// Publish refreshes a signed record and its encrypted replicas.
 func (b *Backend) Publish(ctx context.Context, record discovery.PeerRecord) error {
 	if err := b.StoreRecord(record); err != nil {
 		return err
 	}
-	return b.kad.Provide(ctx, b.key, true)
+	return b.publishReplicas(ctx)
 }
 
 // StoreRecord refreshes the standby record in memory without DHT traffic.
@@ -402,36 +377,6 @@ func (b *Backend) StoreRecord(record discovery.PeerRecord) error {
 	return nil
 }
 
-// MaxLookupPeers bounds one lookup's fan-out.
-const MaxLookupPeers = 64
-
-// Lookup finds providers and fetches each one's record.
-func (b *Backend) Lookup(ctx context.Context, _ string) ([]discovery.PeerRecord, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var out []discovery.PeerRecord
-	seen := make(map[peer.ID]bool)
-	// A directly connected NAS need not wait for provider propagation.
-	for _, id := range b.host.Network().Peers() {
-		if len(out) >= MaxLookupPeers {
-			break
-		}
-		seen[id] = true
-		if record, err := b.fetch(ctx, peer.AddrInfo{ID: id}); err == nil {
-			out = append(out, record)
-		}
-	}
-	for info := range b.kad.FindProvidersAsync(ctx, b.key, MaxLookupPeers) {
-		if info.ID == b.host.ID() || seen[info.ID] || len(out) >= MaxLookupPeers {
-			continue
-		}
-		if record, err := b.fetch(ctx, info); err == nil {
-			out = append(out, record)
-		}
-	}
-	return out, nil
-}
-
 func (b *Backend) fetch(ctx context.Context, info peer.AddrInfo) (discovery.PeerRecord, error) {
 	if len(info.Addrs) > 0 {
 		b.host.Peerstore().AddAddrs(info.ID, info.Addrs, 10*time.Minute)
@@ -440,14 +385,15 @@ func (b *Backend) fetch(ctx context.Context, info peer.AddrInfo) (discovery.Peer
 	defer cancel()
 	stream, err := b.host.NewStream(fetchCtx, info.ID, PrivateRecordProtocol)
 	private := err == nil
-	if err != nil {
+	if err != nil && b.opts.RecordAllowed == nil {
 		stream, err = b.host.NewStream(fetchCtx, info.ID, RecordProtocol)
 	}
 	if err != nil {
 		return discovery.PeerRecord{}, err
 	}
 	defer stream.Close()
-	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
+	deadline, _ := fetchCtx.Deadline()
+	_ = stream.SetDeadline(deadline)
 	if private {
 		b.mu.RLock()
 		own := append([]byte(nil), b.own...)
@@ -476,7 +422,11 @@ func (b *Backend) fetch(ctx context.Context, info peer.AddrInfo) (discovery.Peer
 			return discovery.PeerRecord{}, err
 		}
 	}
-	return discovery.UnmarshalRecord(raw)
+	record, err := discovery.UnmarshalRecord(raw)
+	if err == nil && b.opts.RecordAllowed != nil && !b.opts.RecordAllowed(record) {
+		return discovery.PeerRecord{}, errors.New("unapproved discovery record")
+	}
+	return record, err
 }
 
 // Watch is not supported by a DHT; the controller falls back to polling.
@@ -493,7 +443,6 @@ func (b *Backend) Close() error {
 		closer := b.mdns
 		go func() { _ = closer.Close() }()
 	}
-	_ = b.kad.Close()
 	return b.host.Close()
 }
 

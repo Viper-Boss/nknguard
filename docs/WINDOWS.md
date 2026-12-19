@@ -69,7 +69,7 @@ NKN 获取最新信标；直连未成功时回退到 NKN 中继。窗口显示�
 
 ## 自行编译
 
-使用 Go 1.25.7 或更新版本，在仓库根目录执行（PowerShell）：
+使用 Go 1.27.5 或更新版本，在仓库根目录执行（PowerShell）：
 
 ```powershell
 go test -tags "nknsdk libp2pdht" ./...

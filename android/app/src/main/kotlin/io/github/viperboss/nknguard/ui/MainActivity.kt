@@ -346,7 +346,10 @@ class MainActivity : Activity(), NkgApp.Listener {
         connectionScene.pending = connected && !connectionScene.online
         connectionScene.relay = phase == "relay"
         connectionScene.invalidate()
-        natGauge.update(if (connected) status.optString("nat_behaviour", "unknown") else "unknown")
+        natGauge.update(
+            if (connected) status.optString("nat_behaviour", "unknown") else "unknown",
+            if (connected && status.optBoolean("nat_cached")) status.optLong("nat_measured_at") else 0L
+        )
         nasHeading.text = app.nasRegistry.active().name
         val virtualIP = status.optString("nas_virtual_ip").ifBlank { app.nasRegistry.active().virtualIP }
         accessLine.text = if (virtualIP.isBlank()) "配对后显示你的 NAS 访问地址" else "飞牛访问地址  $virtualIP:5666  ⧉"
@@ -441,16 +444,45 @@ class MainActivity : Activity(), NkgApp.Listener {
 
     private fun manageNas(id: String, name: String) {
         if (app.profileBusy || pairing != null) return
-        AlertDialog.Builder(this).setTitle(name).setItems(arrayOf("重命名", "删除本机配对")) { _, which ->
+        val active = app.nasRegistry.active().id == id
+        val actions = if (active) arrayOf("重命名", "删除本机配对", "子网路由") else arrayOf("重命名", "删除本机配对")
+        AlertDialog.Builder(this).setTitle(name).setItems(actions) { _, which ->
             if (which == 0) {
                 val input = EditText(this).apply { setText(name); setSingleLine() }
                 AlertDialog.Builder(this).setTitle("给 NAS 起个名字").setView(input).setNegativeButton("取消", null)
                     .setPositiveButton("保存") { _, _ -> background { app.nasRegistry.rename(id, input.text.toString()); main.post { renderNasCards(); nasHeading.text = app.nasRegistry.active().name } } }.show()
-            } else {
+            } else if (which == 1) {
                 AlertDialog.Builder(this).setTitle("删除 $name？").setMessage("只删除这台 NAS 在手机上的凭据。建议同时在 NAS 面板撤销授权。")
                     .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ -> NkgVpnService.removeNas(this, id) }.show()
-            }
+            } else editSubnets(id)
         }.show()
+    }
+
+    private fun editSubnets(id: String) {
+        background {
+            app.ensureCore()
+            val routes = app.core.call("subnets").optJSONArray("routes")
+            val value = if (routes == null) "" else (0 until routes.length()).joinToString("\n") { routes.getString(it) }
+            main.post {
+                if (app.nasRegistry.active().id != id) return@post
+                val input = EditText(this).apply {
+                    hint = "192.168.120.0/24"
+                    setText(value)
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("子网路由")
+                    .setMessage("输入 NAS 已共享的网段，每行一条。断开后修改，留空即关闭。")
+                    .setView(input)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("保存") { _, _ ->
+                        if (app.nasRegistry.active().id != id) return@setPositiveButton
+                        background {
+                            app.core.call("subnets", JSONObject().put("routes", input.text.toString()))
+                            main.post { toast("已保存，连接后生效") }
+                        }
+                    }.show()
+            }
+        }
     }
 
     private fun renderPairing() {
@@ -512,6 +544,9 @@ class MainActivity : Activity(), NkgApp.Listener {
         row("NAS 设备 ID", status.optString("nas_id"))
         if (connected) {
             row("隧道接管网段", status.optString("route_cidr"))
+            status.optJSONArray("subnet_routes")?.let { routes ->
+                if (routes.length() > 0) row("局域网子网", (0 until routes.length()).joinToString("、") { routes.getString(it) })
+            }
             row("允许访问范围", status.optString("allowed_cidr").ifEmpty { "等待 NAS 验证信息" })
         }
         row("连接用途", "仅连接已授权 NAS；不提供互联网出口、不接管普通上网。")

@@ -4,7 +4,7 @@
 
 | | Command | Needs | Can |
 |---|---|---|---|
-| core | `go build ./cmd/nknguard` | Go ≥ 1.25.7 and pinned modules | local identity/config/tests; NKN commands require the full build |
+| core | `go build ./cmd/nknguard` | Go ≥ 1.27.5 and pinned modules | local identity/config/tests; NKN commands require the full build |
 | full | `go build -tags "nknsdk libp2pdht" ./cmd/nknguard` | the modules below | everything |
 
 The Windows GUI uses the full build and the official WireGuard for Windows installation.
@@ -42,7 +42,6 @@ Pinned versions (the ones NasSimHub already builds against):
 |---|---|---|
 | github.com/nknorg/nkn-sdk-go | v1.4.8 | nknsdk |
 | github.com/libp2p/go-libp2p | v0.49.0 | libp2pdht |
-| github.com/libp2p/go-libp2p-kad-dht | v0.42.2 | libp2pdht |
 | github.com/multiformats/go-multiaddr | v0.16.1 | libp2pdht |
 | github.com/multiformats/go-multihash | v0.2.3 | libp2pdht |
 | github.com/ipfs/go-cid | v0.6.2 | libp2pdht |

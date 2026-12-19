@@ -37,6 +37,8 @@ func (d *Daemon) ServeDashboard(ctx context.Context) (io.Closer, error) {
 	logins := newLoginThrottle()
 	mux := http.NewServeMux()
 	d.registerUpdates(mux, ctx)
+	d.registerSubnetRoutes(mux)
+	mux.HandleFunc("POST /api/admin/rotate", d.rotateHandler(logins))
 	mux.HandleFunc("GET /api/support", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, supportAddresses)
 	})

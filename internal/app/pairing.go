@@ -91,6 +91,9 @@ type recentPairApproval struct {
 
 type Pairing struct {
 	recent    map[string]recentPairApproval
+	gateway   *subnetGateway
+	refreshed map[string]time.Time
+	rotating  bool
 	mu        sync.Mutex
 	invite    PairInvite
 	pending   map[string]pendingRequest
@@ -124,6 +127,9 @@ func (p *Pairing) NewInvite() (PairInvite, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.rotating {
+		return PairInvite{}, ErrPairingOffline
+	}
 	p.pending = make(map[string]pendingRequest)
 	if p.transport == nil {
 		return PairInvite{}, ErrPairingOffline
@@ -340,6 +346,7 @@ func (p *Pairing) Revoke(ctx context.Context, deviceID string) error {
 
 func (p *Pairing) revokeLocked(ctx context.Context, deviceID string) error {
 	delete(p.recent, deviceID)
+	delete(p.refreshed, deviceID)
 	if !p.owner() {
 		return errors.New("pairing: only the NAS owner can revoke devices")
 	}
@@ -354,6 +361,11 @@ func (p *Pairing) revokeLocked(ctx context.Context, deviceID string) error {
 	for _, member := range current.Members {
 		if member != deviceID {
 			filtered = append(filtered, member)
+		}
+	}
+	if p.gateway != nil {
+		if err := p.gateway.remove(ctx, deviceID); err != nil {
+			return err
 		}
 	}
 	current.Members = filtered

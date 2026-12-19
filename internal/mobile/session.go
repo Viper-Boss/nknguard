@@ -27,13 +27,14 @@ import (
 
 // Prepared is what the app needs to build the VpnService interface.
 type Prepared struct {
-	VirtualIP   string `json:"virtual_ip"`
-	PrefixBits  int    `json:"prefix_bits"`
-	OverlayCIDR string `json:"overlay_cidr"`
-	MTU         int    `json:"mtu"`
-	NASID       string `json:"nas_id"`
-	NASAddress  string `json:"nas_address"`
-	RouteCIDR   string `json:"route_cidr"`
+	VirtualIP    string   `json:"virtual_ip"`
+	PrefixBits   int      `json:"prefix_bits"`
+	OverlayCIDR  string   `json:"overlay_cidr"`
+	MTU          int      `json:"mtu"`
+	NASID        string   `json:"nas_id"`
+	NASAddress   string   `json:"nas_address"`
+	RouteCIDR    string   `json:"route_cidr"`
+	SubnetRoutes []string `json:"subnet_routes,omitempty"`
 }
 
 var errRevoked = errors.New("本机授权已被 NAS 撤销，请重新配对")
@@ -70,10 +71,14 @@ func (a *Agent) prepare() (any, error) {
 		return nil, err
 	}
 	route := nasRoute(profile.NASVirtualIP)
+	subnets, err := a.loadSubnets(profile)
+	if err != nil {
+		return nil, err
+	}
 	return Prepared{
 		VirtualIP: virtual.String(), PrefixBits: OverlayCIDR.Bits(), OverlayCIDR: OverlayCIDR.String(),
 		MTU: TunnelMTU, NASID: profile.NASID, NASAddress: profile.NASAddress,
-		RouteCIDR: route,
+		RouteCIDR: route, SubnetRoutes: subnets,
 	}, nil
 }
 
@@ -352,8 +357,22 @@ func (s *session) prepareController(ctx context.Context) (*mesh.Controller, erro
 	controller.Config.Members = []string{s.profile.NASID}
 	controller.Config.RequireApproval = true
 	controller.Config.ClientDevice = true
+	controller.Config.SubnetGateway = s.profile.NASID
+	controller.Config.SubnetRoutes, err = a.loadSubnets(s.profile)
+	if err != nil {
+		return nil, err
+	}
 	controller.Device = identityDevice
 	controller.Membership = key
+	controller.CredentialOwner = s.profile.NASID
+	controller.CredentialAddress = s.profile.NASAddress
+	controller.AcceptCredential = func(secret string) error {
+		if err := a.Secrets.WriteSecret(SecretJoinSecret, []byte(secret)); err != nil {
+			return err
+		}
+		s.stopWithMessage("NAS 已轮换凭据，已安全保存，请重新连接")
+		return nil
+	}
 	controller.Logger = a.Logger
 	controller.SetSequence(runtime.Sequence)
 	controller.ReserveSequence = store.ReserveSequence
@@ -562,7 +581,10 @@ func (s *session) statusLoop(ctx context.Context) {
 // Publish the terminal status before the status worker stops. Otherwise the
 // Android foreground service could keep displaying its last countdown.
 func (s *session) stopAfterRecoveryTimeout() {
-	s.setPhase(PhaseError, "恢复超时，连接已停止；点连接重试")
+	s.stopWithMessage("恢复超时，连接已停止；点连接重试")
+}
+func (s *session) stopWithMessage(message string) {
+	s.setPhase(PhaseError, message)
 	status := s.agent.status()
 	status.Connected = false
 	status.Phase = PhaseError

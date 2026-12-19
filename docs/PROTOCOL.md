@@ -187,3 +187,26 @@ kernel-WireGuard daemon punches with WireGuard handshakes instead.
 | relay after no path for | 20 s |
 | direct retry | 30 s → 10 min (×2) |
 | handshake freshness | 3 min |
+
+## Subnet grants, credential rotation and discovery replicas
+
+These additions keep the existing envelope version and WireGuard framing.
+
+- The local `subnets.json` binds `routes` to `network_id` and `device_id`.
+  The NAS also requires explicit `grants` with a device ID, tunnel address
+  and WireGuard public key. A routes-only NAS policy stays disabled until
+  the owner selects devices. Clients opt into local routes independently.
+  Disable forwarding before downgrading to a build without grant checks.
+- After a join secret rotation, a fresh signed `PEER_INFO` connection
+  request with an outdated proof can trigger a signed `REKEY` reply over
+  encrypted NKN only. The owner checks the current approval list and
+  original pairing address. The reply contains `connection_id` and
+  `secret`. Clients accept it once for the active request from the pinned
+  NAS. Upgrade clients first. Older clients that ignore the message will
+  need to pair again after rotation.
+- The optional libp2p stream `/nknguard/replica/1.0.0` uses a 32-byte
+  bucket identifier followed by an optional encrypted record. A bucket-only
+  request reads up to eight encrypted records as a JSON array of base64
+  strings. Replicas expire after two minutes. Direct private record
+  exchange remains available with peers lacking this stream. Kademlia
+  provider lookups have been removed. See [discovery details](DHT-NKN.md).

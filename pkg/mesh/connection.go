@@ -260,7 +260,12 @@ func (c *Controller) clientConnectionRequest(ctx context.Context) {
 			_ = c.send(ctx, r.DeviceID, protocol.TypePeerInfo, info)
 		}
 	} else if c.Rendezvous != nil {
-		addresses, err := c.Rendezvous.Addresses(ctx)
+		var addresses []string
+		if c.CredentialAddress != "" {
+			addresses = []string{c.CredentialAddress}
+		} else {
+			addresses, err = c.Rendezvous.Addresses(ctx)
+		}
 		if err != nil {
 			return
 		}

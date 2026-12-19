@@ -27,13 +27,47 @@ import (
 func (c *Controller) reconcileLoop(ctx context.Context) {
 	ticker := time.NewTicker(orDefault(c.Config.Timing.ReconcileInterval, 2*time.Second))
 	defer ticker.Stop()
+	anchor := time.Now()
+	var lastRefresh time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			now := time.Now()
+			// Wall time is used in signatures, while leases and backoff use
+			// monotonic time. Do not mistake slow work for a clock adjustment.
+			if delta := clockCorrection(anchor, now); delta != 0 && (lastRefresh.IsZero() || now.Sub(lastRefresh) >= 30*time.Second) {
+				anchor, lastRefresh = now, now
+				c.onClockCorrection(delta)
+			}
 			c.reconcileOnce(ctx)
 		}
+	}
+}
+
+func clockCorrection(anchor, now time.Time) time.Duration {
+	elapsed := now.Sub(anchor)
+	wall := now.Round(0).Sub(anchor.Round(0))
+	return significantCorrection(wall - elapsed)
+}
+
+func significantCorrection(delta time.Duration) time.Duration {
+	if delta > -20*time.Second && delta < 20*time.Second {
+		return 0
+	}
+	return delta
+}
+
+func (c *Controller) onClockCorrection(delta time.Duration) {
+	c.mu.Lock()
+	c.invalidateCandidatesLocked()
+	delete(c.publications, "") // the local DHT record must be re-signed
+	c.mu.Unlock()
+	c.logger().Info("clock adjusted; refreshing signed discovery record", "component", "mesh", "delta_seconds", int64(delta/time.Second))
+	select {
+	case c.clockRefresh <- struct{}{}:
+	default: // publication is already scheduled
 	}
 }
 
@@ -412,6 +446,9 @@ func (c *Controller) ensureWireGuardPeer(ctx context.Context, peer *Peer) {
 	if len(allowed) == 0 {
 		peer.NoteError("record carries no overlay address inside " + c.Config.OverlayCIDR.String())
 		return
+	}
+	if c.Config.ClientDevice && peer.DeviceID() == c.Config.SubnetGateway {
+		allowed = append(allowed, c.Config.SubnetRoutes...)
 	}
 	config := wireguard.PeerConfig{
 		DeviceID:            peer.DeviceID(),

@@ -13,7 +13,10 @@
     const panel = document.getElementById('nat-panel');
     if (!panel) return;
     panel.dataset.mapping = key;
-    document.getElementById('nat-current-text').textContent = key === 'endpoint-independent' ? '当前：映射稳定 · 以下三种锥型待区分' : key === 'address-dependent' ? '当前：映射受限 · 具有对称型映射特征' : key === 'open' ? '当前：公网 · 无地址转换' : '当前：尚未测定';
+    const cached = status?.nat_cached === true && key !== 'unknown';
+    const measured = status?.nat_measured_at > 0 ? new Date(status.nat_measured_at * 1000).toLocaleTimeString('zh-CN', {hour12:false}) : '';
+    const detail = key === 'endpoint-independent' ? '映射稳定 · 以下三种锥型待区分' : key === 'address-dependent' ? '映射受限 · 具有对称型映射特征' : value.label;
+    document.getElementById('nat-current-text').textContent = (cached ? '上次探测：' : '当前：') + detail;
     panel.querySelectorAll('[data-nat-class]').forEach(card => {
       const active = key === 'endpoint-independent' ? card.dataset.natClass === 'cone' : key === 'address-dependent' && card.dataset.natClass === 'symmetric';
       card.classList.toggle('mapping-match', active);
@@ -23,10 +26,11 @@
     needle.style.transform = `rotate(${value.angle}deg)`;
     needle.style.color = value.color;
     document.getElementById('nat-gauge-label').textContent = value.label;
-    document.getElementById('nat-gauge-hint').textContent = value.hint;
-    document.getElementById('nat-chip-text').textContent = value.chip;
+    const hint = cached ? `上次有效探测 ${measured}，本次样本不足。结果最多保留 2 分钟。` : value.hint;
+    document.getElementById('nat-gauge-hint').textContent = hint;
+    document.getElementById('nat-chip-text').textContent = cached ? '等待复测' : value.chip;
     document.getElementById('nat-gauge-port').textContent = status?.wireguard?.listen_port > 0 ? `UDP ${status.wireguard.listen_port}` : '尚未监听';
-    panel.querySelector('svg').setAttribute('aria-label',`NAT 映射条件：${value.label}。${value.hint}`);
+    panel.querySelector('svg').setAttribute('aria-label',`NAT 映射条件：${value.label}。${hint}`);
   }
   window.addEventListener('nknguard-status', event => update(event.detail));
   window.addEventListener('nknguard-status-unavailable', () => update(null));

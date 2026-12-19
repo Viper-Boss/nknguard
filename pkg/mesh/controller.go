@@ -67,8 +67,11 @@ type Controller struct {
 	Policy     acl.Policy
 	// PairRequest handles an untrusted, signed enrollment request. It must
 	// validate a short-lived invitation before exposing it for local approval.
-	PairRequest func(context.Context, protocol.Envelope) error
-	Logger      *slog.Logger
+	PairRequest                        func(context.Context, protocol.Envelope) error
+	RefreshCredential                  func(context.Context, string, string, string) error
+	AcceptCredential                   func(string) error
+	CredentialOwner, CredentialAddress string
+	Logger                             *slog.Logger
 	// Nudge asks WireGuard to handshake now. See UDPNudge.
 	Nudge func(ctx context.Context, virtualIP netip.Addr)
 	// OnPeerError observes a verified ERROR message from an admitted peer.
@@ -94,6 +97,9 @@ type Controller struct {
 	sequence      uint64
 	selfCands     []nat.EndpointCandidate
 	mapping       nat.PortMapping
+	natHistory    mappingHistory
+	gatherID      uint64
+	clockRefresh  chan struct{}
 	virtualIP     netip.Addr
 	metrics       Metrics
 	// introduced remembers when each rendezvous address was last sent our
@@ -122,12 +128,15 @@ type Controller struct {
 
 // Config is the controller's tunable surface.
 type Config struct {
-	NetworkID   string
-	DeviceName  string
-	DeviceTags  []string
-	OverlayCIDR netip.Prefix
-	Keepalive   int
-	RecordTTL   time.Duration
+	// SubnetGateway and SubnetRoutes are locally approved client settings.
+	SubnetGateway string
+	SubnetRoutes  []string
+	NetworkID     string
+	DeviceName    string
+	DeviceTags    []string
+	OverlayCIDR   netip.Prefix
+	Keepalive     int
+	RecordTTL     time.Duration
 	// Members is an explicit allow-list on top of membership proofs. It lets
 	// an operator pin a device that predates the join secret, and it is empty
 	// in a normal deployment.
@@ -197,6 +206,7 @@ type Metrics struct {
 func New() *Controller {
 	return &Controller{
 		Config:               DefaultConfig(),
+		clockRefresh:         make(chan struct{}, 1),
 		peers:                make(map[string]*Peer),
 		admitted:             make(map[string]struct{}),
 		bridges:              make(map[string]*relay.Bridge),
@@ -363,6 +373,9 @@ func (c *Controller) admit(record discovery.PeerRecord) bool {
 			c.mu.Unlock()
 			return true
 		}
+	}
+	if c.Config.RequireApproval && c.Membership != nil {
+		return false
 	}
 	return c.Authorized(record.DeviceID)
 }
@@ -820,15 +833,26 @@ func (c *Controller) gatherCandidates(ctx context.Context) {
 	if c.Candidates == nil {
 		return
 	}
+	c.mu.Lock()
+	c.gatherID++
+	id := c.gatherID
+	c.mu.Unlock()
 	// Bound startup and refresh, including DNS and all STUN servers together.
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	candidates, mapping, err := c.Candidates.Gather(ctx)
+	c.mu.Lock()
+	if id != c.gatherID {
+		c.mu.Unlock()
+		return // a newer probe, clock correction or network change superseded us
+	}
 	if err != nil {
+		c.mapping = nat.PortMapping{Behaviour: nat.BehaviourUnknown}
+		c.mu.Unlock()
 		c.logger().Warn("candidate gathering failed", "component", "nat", "error", err)
 		return
 	}
-	c.mu.Lock()
+	c.natHistory.observe(mapping, time.Now())
 	// A transient STUN outage must not erase a still-valid public mapping
 	// and reset every peer's retry backoff on the next published record.
 	reflexive := false
@@ -869,7 +893,7 @@ func (c *Controller) RefreshCandidates(ctx context.Context) {
 //     earned on the previous network.
 func (c *Controller) NetworkChanged(ctx context.Context) {
 	c.mu.Lock()
-	c.selfCands = nil // mappings from the previous network are no longer valid
+	c.invalidateCandidatesLocked()
 	var cancelChecks []context.CancelFunc
 	for _, operation := range c.iceOperations {
 		cancelChecks = append(cancelChecks, operation.cancel)
@@ -989,9 +1013,11 @@ func (c *Controller) buildRecord(ctx context.Context) (discovery.PeerRecord, err
 }
 
 func (c *Controller) publishLoop(ctx context.Context) {
-	ticker := time.NewTicker(orDefault(c.Config.Timing.RepublishInterval, 30*time.Second))
+	interval := orDefault(c.Config.Timing.RepublishInterval, 30*time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	first := true
+	clockAdjusted := false
 	for {
 		if !first {
 			c.gatherCandidates(ctx)
@@ -1018,12 +1044,20 @@ func (c *Controller) publishLoop(ctx context.Context) {
 					c.notePublication("", record, time.Now(), false)
 				}
 			}
-			c.pushRecord(ctx, record)
+			if clockAdjusted {
+				c.refreshLiveRecords(ctx, record)
+			} else {
+				c.pushRecord(ctx, record)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			clockAdjusted = false
+		case <-c.clockRefresh:
+			clockAdjusted = true
+			ticker.Reset(interval)
 		}
 	}
 }
@@ -1206,6 +1240,31 @@ func (c *Controller) introduceWithInterval(ctx context.Context, addresses []stri
 	}
 }
 
+func (c *Controller) onCredential(ctx context.Context, e protocol.Envelope) error {
+	var update protocol.CredentialUpdate
+	if !c.Config.ClientDevice || !c.Config.RequireApproval || c.CredentialAddress == "" ||
+		e.ToDeviceID != c.Device.DeviceID() || e.FromDeviceID != c.CredentialOwner ||
+		signaling.Source(ctx) != c.CredentialAddress || e.DecodePayload(&update) != nil || !membership.ValidJoinSecret(update.Secret) {
+		return errors.New("invalid credential source or payload")
+	}
+	c.mu.Lock()
+	if len(update.ConnectionID) != 32 || c.clientConnectionID != update.ConnectionID || c.clientInfoReceived || !time.Now().Before(c.clientConnectUntil) {
+		c.mu.Unlock()
+		return errors.New("stale credential update")
+	}
+	c.clientInfoReceived = true
+	c.mu.Unlock()
+	if err := c.AcceptCredential(update.Secret); err != nil {
+		c.mu.Lock()
+		if c.clientConnectionID == update.ConnectionID {
+			c.clientInfoReceived = false
+		}
+		c.mu.Unlock()
+		return errors.New("credential update failed")
+	}
+	return nil
+}
+
 // onPeerInfo accepts an introduction. It is an open message type, so the
 // sender may be a stranger: the record inside must be signed by the same key
 // that signed the envelope, and ingestRecord then applies the full chain —
@@ -1223,6 +1282,14 @@ func (c *Controller) onPeerInfo(ctx context.Context, envelope protocol.Envelope)
 		return errors.New("mesh: PEER_INFO carries someone else's record")
 	}
 	if c.Config.OwnerDevice && info.WantReply {
+		// Only an approved root signing a fresh connection request on its pinned
+		// NKN identity may recover after rotation. Never use the record as a reply address.
+		if c.RefreshCredential != nil && c.Membership != nil && len(info.ConnectionID) == 32 &&
+			signaling.Source(ctx) != "" && signaling.Source(ctx) == record.NKNAddress &&
+			c.Authorized(record.DeviceID) && record.Verify(c.Config.NetworkID, time.Now()) == nil &&
+			c.Membership.Verify(record.DeviceID, record.RootPublicKey, record.MembershipProof) != nil {
+			return c.RefreshCredential(ctx, record.DeviceID, signaling.Source(ctx), info.ConnectionID)
+		}
 		if record.Verify(c.Config.NetworkID, time.Now()) != nil || !c.admit(record) || !c.permits(record) {
 			c.refuseUnapproved(ctx, record)
 			return nil
@@ -1232,7 +1299,7 @@ func (c *Controller) onPeerInfo(ctx context.Context, envelope protocol.Envelope)
 		}
 	}
 	c.ingestRecord(ctx, record)
-	if c.Config.ClientDevice && record.Verify(c.Config.NetworkID, time.Now()) == nil && c.Authorized(record.DeviceID) {
+	if c.Config.ClientDevice && record.Verify(c.Config.NetworkID, time.Now()) == nil && c.admit(record) {
 		c.mu.Lock()
 		if info.ConnectionID == c.clientConnectionID || !protocol.HasCapability(record.Capabilities, protocol.CapRecordRenewalV1) {
 			c.clientInfoReceived = true
@@ -1430,6 +1497,9 @@ func (c *Controller) newDispatcher() *signaling.Dispatcher {
 		},
 	}
 	dispatcher.Handle(protocol.TypePeerInfo, c.onPeerInfo)
+	if c.AcceptCredential != nil {
+		dispatcher.Handle(protocol.TypeRekey, c.onCredential)
+	}
 	if c.PairRequest != nil {
 		dispatcher.Handle(protocol.TypePairRequest, c.PairRequest)
 	}

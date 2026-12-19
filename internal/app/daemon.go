@@ -46,8 +46,10 @@ type Daemon struct {
 	Logs       *LogRing
 	Started    time.Time
 	// Usage counts active installations anonymously; see pkg/usagestats.
-	Usage *usagestats.Reporter
+	Usage   *usagestats.Reporter
+	subnets *subnetGateway
 
+	reload     atomic.Bool
 	down       context.CancelFunc
 	downOnce   sync.Once
 	nknAddress atomic.Value
@@ -84,7 +86,12 @@ func RunDaemon(ctx context.Context, cfg config.Config, logOut io.Writer) error {
 	if !hasTunnelPrivilege() {
 		return errors.New("the daemon needs administrator privileges to manage WireGuard")
 	}
-	return runDaemon(ctx, cfg, logOut, wireguard.NewHostManager)
+	for {
+		err := runDaemon(ctx, cfg, logOut, wireguard.NewHostManager)
+		if err != errReload || ctx.Err() != nil {
+			return err
+		}
+	}
 }
 
 func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newManager func(wireguard.Keystore, string, string) wireguard.Manager) (resultErr error) {
@@ -127,6 +134,23 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	controller.Config.RequireApproval = cfg.Pairing.ApprovalRequired
 	controller.Config.OwnerDevice = current.IsOwner
 	controller.Config.ClientDevice = !current.IsOwner
+	if !current.IsOwner {
+		routes, err := node.State.LoadSubnets(current.NetworkID, current.DeviceID)
+		if err != nil {
+			return err
+		}
+		routes, err = wireguard.ValidateSubnets(routes, cfg.OverlayPrefix())
+		if err != nil {
+			return err
+		}
+		if len(routes) != 0 {
+			if len(current.Members) != 1 || !cfg.Pairing.ApprovalRequired {
+				return errors.New("子网路由需要通过配对链接绑定一台 NAS")
+			}
+			controller.Config.SubnetGateway = current.Members[0]
+			controller.Config.SubnetRoutes = routes
+		}
+	}
 	for deviceID, address := range current.MemberAddresses {
 		controller.RememberApprovedAddress(deviceID, address)
 	}
@@ -172,6 +196,12 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	controller.Direct = &mesh.WireGuardStrategy{WireGuard: wg, Nudge: mesh.UDPNudge}
 	controller.Nudge = mesh.UDPNudge
 	daemon := &Daemon{Config: cfg, Node: node, Controller: controller, WireGuard: wg, Logger: logger, Logs: ring, Started: time.Now(), down: cancel}
+	// Cancellation during NKN bootstrap must reload the new credential too.
+	defer func() {
+		if daemon.reload.Load() && (resultErr == nil || resultErr == context.Canceled) {
+			resultErr = errReload
+		}
+	}()
 	// Keep the control API alive until interface cleanup completes. A client's
 	// disconnect waits for this socket to disappear, not just for the stop ACK.
 	apiCtx, apiCancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -186,8 +216,8 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	}
 	defer func() {
 		cleanupErr := cleanupTunnel(wg, node.State)
-		resultErr = errors.Join(resultErr, cleanupErr)
 		if cleanupErr != nil {
+			resultErr = errors.Join(resultErr, cleanupErr)
 			logger.Error("removing interface failed", "component", "wireguard", "error", cleanupErr)
 		}
 	}()
@@ -200,6 +230,22 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	}
 	if err := wg.EnsureInterface(runCtx, interfaceConfig); err != nil {
 		return fmt.Errorf("bring up %s: %w", cfg.WireGuard.Interface, err)
+	}
+	if len(controller.Config.SubnetRoutes) != 0 {
+		client, ok := wg.(interface {
+			SetClientSubnets(context.Context, []string) error
+		})
+		if !ok {
+			return errors.New("此平台暂不支持子网路由")
+		}
+		if err := client.SetClientSubnets(runCtx, controller.Config.SubnetRoutes); err != nil {
+			return err
+		}
+	}
+	if gateway, ok := wg.(subnetPolicy); ok && current.IsOwner && cfg.Pairing.ApprovalRequired {
+		daemon.subnets = &subnetGateway{policy: gateway, store: node.State, overlay: cfg.OverlayPrefix(), network: current.NetworkID, device: current.DeviceID}
+		daemon.subnets.controller = controller
+		daemon.subnets.logger = logger
 	}
 	logger.Info("wireguard interface up", "component", "wireguard", "interface", cfg.WireGuard.Interface, "address", interfaceConfig.Address)
 
@@ -238,12 +284,30 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	}
 	pairing := NewPairing(node, controller, nil)
 	daemon.Pairing = pairing
+	if current.IsOwner && cfg.Pairing.ApprovalRequired {
+		controller.RefreshCredential = pairing.refreshCredential
+	} else if !current.IsOwner && cfg.Pairing.ApprovalRequired && len(current.Members) == 1 {
+		controller.CredentialOwner = current.Members[0]
+		controller.CredentialAddress = current.MemberAddresses[current.Members[0]]
+		controller.AcceptCredential = func(secret string) error {
+			if err := node.Keystore.WriteSecret(JoinSecretName, []byte(secret)); err != nil {
+				return err
+			}
+			daemon.requestReload()
+			return nil
+		}
+	}
 	controller.PairRequest = pairing.HandleRequest
 	if err := pairing.CleanPending(runCtx); err != nil {
 		return err
 	}
 	if err := controller.PruneUntrackedPeers(runCtx); err != nil {
 		return err
+	}
+	if daemon.subnets != nil {
+		pairing.gateway = daemon.subnets
+		daemon.subnets.restore(runCtx)
+		go daemon.subnets.monitor(runCtx)
 	}
 	daemon.Usage = NewUsageReporter(cfg, node.Keystore, logger)
 	panel, err := daemon.ServeDashboard(runCtx)
@@ -418,11 +482,11 @@ func (d *Daemon) Status(ctx context.Context) diagnostics.Status {
 		NetworkID: d.Controller.Config.NetworkID,
 		StartedAt: d.Started,
 		Uptime:    time.Since(d.Started).Round(time.Second).String(),
-		NAT:       d.Controller.PortMapping().Behaviour,
 		WireGuard: d.WireGuard.Status(ctx),
 		Peers:     d.Controller.Peers(),
 		Metrics:   d.Controller.Metrics(),
 	}
+	status.NAT, status.NATMeasuredAt, status.NATCached = d.Controller.MappingStatus()
 	if address, ok := d.nknAddress.Load().(string); ok {
 		status.NKNAddress = address
 	}
