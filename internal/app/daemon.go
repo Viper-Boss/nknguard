@@ -231,15 +231,18 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	if err := wg.EnsureInterface(runCtx, interfaceConfig); err != nil {
 		return fmt.Errorf("bring up %s: %w", cfg.WireGuard.Interface, err)
 	}
-	if len(controller.Config.SubnetRoutes) != 0 {
+	if !current.IsOwner {
 		client, ok := wg.(interface {
 			SetClientSubnets(context.Context, []string) error
 		})
-		if !ok {
+		if !ok && len(controller.Config.SubnetRoutes) != 0 {
 			return errors.New("此平台暂不支持子网路由")
 		}
-		if err := client.SetClientSubnets(runCtx, controller.Config.SubnetRoutes); err != nil {
-			return err
+		// Also called without routes, to drop those a killed daemon left.
+		if ok {
+			if err := client.SetClientSubnets(runCtx, controller.Config.SubnetRoutes); err != nil {
+				return err
+			}
 		}
 	}
 	if gateway, ok := wg.(subnetPolicy); ok && current.IsOwner && cfg.Pairing.ApprovalRequired {
@@ -308,6 +311,8 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 		pairing.gateway = daemon.subnets
 		daemon.subnets.restore(runCtx)
 		go daemon.subnets.monitor(runCtx)
+	} else if keeper, ok := wg.(forwardingKeeper); ok && current.IsOwner {
+		go maintainIsolation(runCtx, keeper, logger)
 	}
 	daemon.Usage = NewUsageReporter(cfg, node.Keystore, logger)
 	panel, err := daemon.ServeDashboard(runCtx)

@@ -39,6 +39,7 @@ type LinuxManager struct {
 	applied  bool
 	isolated bool
 	grants   []SubnetGrant
+	gateway  subnetInstall
 	lastErr  string
 }
 
@@ -377,11 +378,23 @@ func (m *LinuxManager) Down(ctx context.Context) error {
 	return m.clearIsolationLocked(ctx)
 }
 
+// clientSubnetMetric ranks tunnel routes below a directly connected network
+// with the same prefix. At home the LAN is then used directly, and the tunnel
+// route takes over once that network is gone. A more specific route such as a
+// /32 still goes through the tunnel.
+const clientSubnetMetric = "20880"
+
+// SetClientSubnets replaces the LAN routes that lead to the paired NAS.
 func (m *LinuxManager) SetClientSubnets(ctx context.Context, routes []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// The interface can outlive a killed daemon together with the routes it
+	// installed. The overlay route itself is "proto kernel" and is kept.
+	// Leftovers are not worth refusing to start over; a real problem shows up
+	// in the replace below.
+	_, _ = m.runner.Run(ctx, "ip", "-4", "route", "flush", "dev", m.ifaceName, "proto", "boot")
 	for _, route := range routes {
-		if _, err := m.runner.Run(ctx, "ip", "-4", "route", "add", route, "dev", m.ifaceName); err != nil {
+		if _, err := m.runner.Run(ctx, "ip", "-4", "route", "replace", route, "dev", m.ifaceName, "proto", "boot", "metric", clientSubnetMetric); err != nil {
 			return fmt.Errorf("无法安装子网路由 %s: %w", route, err)
 		}
 	}

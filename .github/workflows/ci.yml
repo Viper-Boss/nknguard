@@ -32,6 +32,10 @@ jobs:
         run: go test ./...
       - name: race
         run: go test -race ./...
+      - name: subnet routing with real iptables and WireGuard
+        run: |
+          command -v wg >/dev/null || { sudo apt-get update; sudo apt-get install -y wireguard-tools; }
+          sudo env "PATH=$PATH" ./scripts/test-subnets.sh
       - name: build linux-amd64 / linux-arm64 (core)
         run: |
           GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/nknguard
@@ -51,7 +55,7 @@ jobs:
         working-directory: cmd/nknguard
         run: go run github.com/tc-hib/go-winres@v0.3.3 simply --arch amd64 --manifest gui --icon winres/icon.png --product-name NKNGuard --file-description "NKNGuard Windows client" --original-filename NKNGuard-Windows.exe
       - name: build Windows app
-        run: go build -tags "nknsdk libp2pdht" -trimpath -ldflags "-H=windowsgui -X main.guiBuild=1 -X github.com/Viper-Boss/nknguard/internal/app.Version=0.2.23" -o NKNGuard-Windows.exe ./cmd/nknguard
+        run: go build -tags "nknsdk libp2pdht" -trimpath -ldflags "-H=windowsgui -X main.guiBuild=1 -X github.com/Viper-Boss/nknguard/internal/app.Version=0.2.24" -o NKNGuard-Windows.exe ./cmd/nknguard
       - name: native Windows GUI launch
         shell: pwsh
         run: packaging/windows/smoke-ui.ps1
@@ -66,13 +70,13 @@ jobs:
             choco install innosetup --yes --no-progress
             if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
           }
-          & $compiler '/DAppVersion=0.2.23' packaging/windows/nknguard.iss
+          & $compiler '/DAppVersion=0.2.24' packaging/windows/nknguard.iss
           if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed" }
       - name: smoke test install upgrade and uninstall
         shell: pwsh
         run: |
           $target = Join-Path $env:RUNNER_TEMP "nknguard-install-test"
-          $installer = (Resolve-Path dist/windows/NKNGuard-Setup-0.2.23.exe).Path
+          $installer = (Resolve-Path dist/windows/NKNGuard-Setup-0.2.24.exe).Path
           foreach ($iteration in 1..2) {
             $process = Start-Process $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$target`"") -PassThru -Wait -WindowStyle Hidden
             if ($process.ExitCode -ne 0 -or !(Test-Path "$target\NKNGuard-Windows.exe")) { throw "Install/upgrade failed" }
@@ -85,7 +89,7 @@ jobs:
           name: NKNGuard-Windows
           path: |
             NKNGuard-Windows.exe
-            dist/windows/NKNGuard-Setup-0.2.23.exe
+            dist/windows/NKNGuard-Setup-0.2.24.exe
           if-no-files-found: error
 
   full:

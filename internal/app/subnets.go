@@ -31,6 +31,12 @@ type subnetGateway struct {
 	counters        map[string]uint64
 	active          bool
 	lastError       string
+	failures        int
+}
+
+// forwardingKeeper repairs firewall rules that other software removed.
+type forwardingKeeper interface {
+	MaintainForwarding(context.Context) (bool, error)
 }
 type subnetDevice struct {
 	ID, Name, IP string
@@ -44,6 +50,8 @@ type subnetStatus struct {
 	Error     string         `json:"error,omitempty"`
 }
 
+// restore opens the saved policy. The monitor repeats it until it succeeds:
+// at boot the LAN is often not configured yet when the daemon starts.
 func (g *subnetGateway) restore(ctx context.Context) {
 	v, err := g.store.LoadGateway(g.network, g.device)
 	g.routes, g.grants = v.Routes, v.Grants
@@ -66,9 +74,49 @@ func (g *subnetGateway) restore(ctx context.Context) {
 		}
 	}
 	g.active = err == nil && len(v.Routes) > 0
-	if err != nil {
-		g.lastError = err.Error()
-		g.logger.Warn("子网转发未恢复", "component", "subnet", "error", err)
+	g.counters = nil
+	if err == nil {
+		if g.failures > 0 && g.active {
+			g.logger.Info("子网转发已恢复", "component", "subnet", "routes", g.routes)
+		}
+		g.lastError, g.failures = "", 0
+		return
+	}
+	// Nothing may stay open while the panel reports the sharing as off.
+	if closeErr := g.policy.SetSubnetPolicy(ctx, g.overlay, nil, nil); closeErr != nil {
+		err = errors.Join(err, closeErr)
+	}
+	g.fail(err)
+}
+
+// fail records why the sharing is off and logs each distinct reason once.
+func (g *subnetGateway) fail(err error) {
+	g.active = false
+	g.failures++
+	if message := err.Error(); message != g.lastError {
+		g.lastError = message
+		g.logger.Warn("子网转发未恢复", "component", "subnet", "error", message)
+	}
+}
+
+// maintain verifies the live rules and retries a policy that is not open.
+func (g *subnetGateway) maintain(ctx context.Context) {
+	if keeper, ok := g.policy.(forwardingKeeper); ok {
+		repaired, err := keeper.MaintainForwarding(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if repaired {
+			g.counters = nil // reinstalled rules count from zero
+			g.logger.Warn("转发规则被其他程序改动，已重新安装", "component", "subnet")
+		}
+		if err != nil {
+			g.fail(err)
+			return // the next tick reinstalls the policy or closes it
+		}
+	}
+	if !g.active && (len(g.routes) > 0 || g.failures > 0) {
+		g.restore(ctx)
 	}
 }
 func (g *subnetGateway) choices() ([]subnetDevice, map[string]wireguard.SubnetGrant) {
@@ -142,10 +190,25 @@ func (g *subnetGateway) remove(ctx context.Context, id string) error {
 	if len(next) == len(g.grants) {
 		return nil
 	}
-	if len(next) == 0 || !g.active {
+	if len(next) == 0 {
 		return g.commit(ctx, nil, nil)
 	}
-	return g.commit(ctx, g.routes, next)
+	if g.active && g.commit(ctx, g.routes, next) == nil {
+		return nil
+	}
+	// The sharing cannot be open right now, for example because the LAN is
+	// down. Close it, forget only this device and let the monitor reopen it
+	// for the others.
+	if err := g.policy.SetSubnetPolicy(ctx, g.overlay, nil, nil); err != nil {
+		return err
+	}
+	if err := g.store.SaveGateway(state.Subnets{NetworkID: g.network, DeviceID: g.device, Routes: g.routes, Grants: next}); err != nil {
+		return err
+	}
+	g.grants, g.active, g.counters = next, false, nil
+	g.failures = max(g.failures, 1)
+	g.logger.Info("已移除设备的子网授权", "component", "subnet", "device", id)
+	return nil
 }
 func (g *subnetGateway) commit(ctx context.Context, routes []string, grants []wireguard.SubnetGrant) error {
 	g.sample(ctx)
@@ -176,6 +239,7 @@ func (g *subnetGateway) commit(ctx context.Context, routes []string, grants []wi
 	}
 	g.logger.Info("子网授权变更", "component", "subnet", "previous_devices", before, "devices", after, "previous_routes", g.routes, "routes", routes)
 	g.routes, g.grants, g.active, g.lastError = routes, grants, len(routes) > 0, ""
+	g.failures = 0
 	return nil
 }
 func (g *subnetGateway) sample(ctx context.Context) {
@@ -203,17 +267,55 @@ func (g *subnetGateway) sample(ctx context.Context) {
 	}
 	g.counters = totals
 }
+
+const (
+	subnetRetryInterval = 10 * time.Second
+	subnetCheckInterval = time.Minute
+	// Retry quickly for five minutes, then once per check interval.
+	subnetFastRetries = 30
+)
+
 func (g *subnetGateway) monitor(ctx context.Context) {
-	t := time.NewTicker(time.Minute)
+	t := time.NewTicker(subnetRetryInterval)
 	defer t.Stop()
+	checked := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			g.mu.Lock()
-			g.sample(ctx)
+			retry := g.failures > 0 && g.failures <= subnetFastRetries
+			if retry || time.Since(checked) >= subnetCheckInterval {
+				checked = time.Now()
+				g.sample(ctx)
+				g.maintain(ctx)
+			}
 			g.mu.Unlock()
+		}
+	}
+}
+
+// maintainIsolation covers an owner without a subnet gateway, which still
+// relies on the NAS-only rules.
+func maintainIsolation(ctx context.Context, keeper forwardingKeeper, logger *slog.Logger) {
+	t := time.NewTicker(subnetCheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			repaired, err := keeper.MaintainForwarding(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if repaired {
+				logger.Warn("转发隔离规则被其他程序改动，已重新安装", "component", "wireguard")
+			}
+			if err != nil {
+				logger.Error("检查转发隔离规则失败", "component", "wireguard", "error", err)
+			}
 		}
 	}
 }

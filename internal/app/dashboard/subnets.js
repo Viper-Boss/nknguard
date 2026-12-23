@@ -27,7 +27,8 @@
     field.value = (state.routes || []).join('\n');
     field.disabled = save.disabled = !state.supported;
     disable.disabled = !state.supported || !(state.active || field.value);
-    badge.textContent = state.active ? '已启用' : state.supported ? '已关闭' : '不可用';
+    const pending = !state.active && state.error && (state.routes || []).length > 0;
+    badge.textContent = state.active ? '已启用' : pending ? '未生效' : state.supported ? '已关闭' : '不可用';
     badge.className = 'pill ' + (state.active ? 'good' : 'neutral');
     result.textContent = state.error || (state.supported ? '' : '此功能适用于启用设备审批的 Linux NAS。');
   }
