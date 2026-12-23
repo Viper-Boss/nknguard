@@ -7,6 +7,30 @@ import java.util.Locale
 object Text {
     const val notificationConnecting = "正在连接 NAS…"
 
+    enum class PrimaryAction(val label: String, val actionable: Boolean = true) {
+        Starting("正在启动…", false),
+        Connect("连接"),
+        Disconnect("断开"),
+        Restart("重试启动"),
+        Pair("配对 NAS"),
+        PairAgain("重新配对"),
+        WaitingForApproval("等待配对完成", false),
+    }
+
+    fun primaryAction(status: JSONObject, knownNas: Boolean, pairingStage: String?): PrimaryAction {
+        val phase = status.optString("phase")
+        val revoked = status.optBoolean("revoked") || phase == "revoked"
+        return when {
+            status.optBoolean("connected") -> PrimaryAction.Disconnect
+            phase == "core_unavailable" -> PrimaryAction.Restart
+            pairingStage == "connecting" || pairingStage == "waiting" -> PrimaryAction.WaitingForApproval
+            !status.has("paired") -> PrimaryAction.Starting
+            status.optBoolean("paired") && !revoked -> PrimaryAction.Connect
+            knownNas || revoked -> PrimaryAction.PairAgain
+            else -> PrimaryAction.Pair
+        }
+    }
+
     fun phaseTitle(status: JSONObject): String = when (status.optString("phase")) {
         "not_paired" -> "未配对"
         "idle" -> "未连接"

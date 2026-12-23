@@ -152,15 +152,32 @@ class MainActivity : Activity(), NkgApp.Listener {
 
     // ---- actions ------------------------------------------------------------------
 
+    private fun primaryAction() = Text.primaryAction(
+        status, app.nasRegistry.active().nasId.isNotEmpty(), pairing?.optString("stage"),
+    )
+
     private fun onConnectClicked() {
-        if (status.optString("phase") == "core_unavailable" && (!status.optBoolean("paired") || status.optBoolean("revoked"))) {
-            background { app.ensureCore(); app.refreshStatus() }
-            return
+        when (val action = primaryAction()) {
+            Text.PrimaryAction.Restart -> background { app.ensureCore(); app.refreshStatus() }
+            Text.PrimaryAction.Disconnect -> NkgVpnService.disconnect(this)
+            Text.PrimaryAction.Pair, Text.PrimaryAction.PairAgain -> showPairingOptions(action)
+            Text.PrimaryAction.Connect -> requestVpnConnection()
+            Text.PrimaryAction.Starting, Text.PrimaryAction.WaitingForApproval -> Unit
         }
-        if (status.optBoolean("connected")) {
-            NkgVpnService.disconnect(this)
-            return
-        }
+    }
+
+    private fun showPairingOptions(action: Text.PrimaryAction) {
+        val title = if (action == Text.PrimaryAction.PairAgain) "重新配对 ${app.nasRegistry.active().name}" else action.label
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(arrayOf("扫描 NAS 二维码", "粘贴配对链接")) { _, choice ->
+                if (choice == 0) onScanClicked() else onPasteClicked()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun requestVpnConnection() {
         requestNotifications()
         val consent = VpnService.prepare(this)
         if (consent != null) {
@@ -389,12 +406,20 @@ class MainActivity : Activity(), NkgApp.Listener {
         renderNasCards()
 
         deviceLine.text = app.info.optString("device_id").let { if (it.isEmpty()) "正在启动核心…" else "本机设备 ID：$it" }
-        statusTitle.text = Text.phaseTitle(status)
+        val action = primaryAction()
+        statusTitle.text = when {
+            action == Text.PrimaryAction.Starting -> "正在启动客户端…"
+            action == Text.PrimaryAction.PairAgain && !revoked -> "需要重新配对"
+            else -> Text.phaseTitle(status)
+        }
         if (status.optString("connection_phase") == "connecting" && status.optLong("recovery_remaining_seconds") > 0) {
             statusTitle.text = "${statusTitle.text} · ${status.optLong("recovery_remaining_seconds")} 秒"
         }
         val error = status.optString("last_error")
-        statusHint.text = listOf(Text.phaseHint(status), if (phase in setOf("waiting", "error", "connecting_nkn", "core_unavailable")) error else "")
+        val hint = if (action == Text.PrimaryAction.PairAgain) {
+            "请在这台 NAS 的「配对与授权」中生成新二维码，再点下方按钮扫码或粘贴配对链接。"
+        } else Text.phaseHint(status)
+        statusHint.text = listOf(hint, if (phase in setOf("waiting", "error", "connecting_nkn", "core_unavailable")) error else "")
             .filter { it.isNotEmpty() }.joinToString("\n")
         (statusDot.background as GradientDrawable).setColor(
             when {
@@ -405,10 +430,9 @@ class MainActivity : Activity(), NkgApp.Listener {
             },
         )
 
-        connectButton.visibility = if ((paired && !revoked) || phase == "core_unavailable") View.VISIBLE else View.GONE
-        connectButton.text = if (connected) "断开" else if (phase == "core_unavailable" && (!paired || revoked)) "重试启动" else "连接"
+        connectButton.text = action.label
         style(connectButton, primary = !connected)
-        connectButton.isEnabled = !busy
+        connectButton.isEnabled = !busy && action.actionable
         retryButton.visibility = if (connected && !revoked && status.optString("phase") != "direct") View.VISIBLE else View.GONE
         retryButton.isEnabled = !busy && !status.optBoolean("direct_attempting")
         retryButton.text = if (status.optBoolean("direct_attempting")) "正在尝试直连…" else "重试直连"
@@ -682,6 +706,8 @@ class MainActivity : Activity(), NkgApp.Listener {
             setPadding(0, dp(8), 0, 0)
         }
         card.addView(statusHint)
+        connectButton = button("正在启动…") { onConnectClicked() }.also { it.isEnabled = false }
+        card.addView(connectButton, spaced())
         accessLine = TextView(this).apply {
             textSize = 13f
             setTextColor(palette.accent)
@@ -690,8 +716,6 @@ class MainActivity : Activity(), NkgApp.Listener {
         card.addView(accessLine)
         column.addView(card, spaced())
 
-        connectButton = button("连接") { onConnectClicked() }
-        column.addView(connectButton, spaced())
         retryButton = button("重试直连") {
             background {
                 app.core.call("retry_direct")

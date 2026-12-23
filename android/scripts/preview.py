@@ -34,7 +34,7 @@ fixture = {"selected": "legacy", "entries": [
 adb("shell", f"run-as {package} sh -c 'cat > files/nas-registry.json'", input=json.dumps(fixture, ensure_ascii=False).encode())
 start()
 screenshot("android-home.png")
-def find_text(text):
+def find_text(text, scroll=True):
     for _ in range(6):
         adb("shell", "uiautomator", "dump", "/sdcard/nkg-preview.xml")
         xml = subprocess.check_output(["adb", "shell", "cat", "/sdcard/nkg-preview.xml"])
@@ -53,15 +53,26 @@ def find_text(text):
         target = next((n for n in nodes if n.get("text") == text), None)
         if target is not None:
             return target
+        if not scroll:
+            time.sleep(1)
+            continue
         size = subprocess.check_output(["adb", "shell", "wm", "size"]).decode()
         w, h = map(int, re.findall(r"(\d+)x(\d+)", size)[-1])
         adb("shell", "input", "swipe", str(w//2), str(h*3//4), str(w//2), str(h//3), "450")
         time.sleep(1)
     raise AssertionError(f"Missing UI element: {text}")
 
-target = find_text("办公室 NAS · 演示")
-x1, y1, x2, y2 = map(int, re.findall(r"\d+", target.get("bounds")))
-adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+def tap(node):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+    adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+
+find_text("需要重新配对", scroll=False)
+tap(find_text("重新配对", scroll=False))
+find_text("重新配对 家庭 NAS · 演示", scroll=False)
+find_text("扫描 NAS 二维码", scroll=False)
+find_text("粘贴配对链接", scroll=False)
+adb("shell", "input", "keyevent", "BACK")
+tap(find_text("办公室 NAS · 演示"))
 time.sleep(2)
 (output / "switch-early-logcat.txt").write_bytes(subprocess.check_output(["adb", "logcat", "-d"]))
 for _ in range(25):
@@ -82,4 +93,4 @@ w, h = map(int, re.findall(r"(\d+)x(\d+)", size)[-1])
 adb("shell", "input", "swipe", str(w//2), str(h*4//5), str(w//2), str(h*3//10), "450")
 time.sleep(1)
 screenshot("android-nat-gauge.png")
-print("Native UI and isolated NAS profile switch passed")
+print("Native UI, pairing recovery actions and isolated NAS profile switch passed")
