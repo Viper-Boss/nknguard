@@ -71,12 +71,14 @@ wg_in() { # run wg where the control socket of that side is visible
   fi
 }
 (umask 077; wg genkey >"$WORK/nas.key"; wg genkey >"$WORK/client.key")
-NAS_KEY=$(wg pubkey <"$WORK/nas.key")
-NKG_TEST_CLIENT_KEY=$(wg pubkey <"$WORK/client.key")
+# Keys travel through pipes, as in the product: the AppArmor profile that newer
+# Ubuntu releases ship for wg denies reading files under /tmp.
+NAS_KEY=$(cat "$WORK/nas.key" | wg pubkey)
+NKG_TEST_CLIENT_KEY=$(cat "$WORK/client.key" | wg pubkey)
 export NKG_TEST_CLIENT_KEY
 add_tunnel "$NAS"; add_tunnel "$CLIENT"
-wg_in "$NAS" wg set nkgtest private-key "$WORK/nas.key" listen-port 51899 peer "$NKG_TEST_CLIENT_KEY" allowed-ips 10.88.1.2/32
-wg_in "$CLIENT" wg set nkgtest private-key "$WORK/client.key" peer "$NAS_KEY" endpoint 172.31.0.1:51899 allowed-ips 10.88.1.1/32,192.168.177.0/24
+cat "$WORK/nas.key" | wg_in "$NAS" wg set nkgtest private-key /dev/stdin listen-port 51899 peer "$NKG_TEST_CLIENT_KEY" allowed-ips 10.88.1.2/32
+cat "$WORK/client.key" | wg_in "$CLIENT" wg set nkgtest private-key /dev/stdin peer "$NAS_KEY" endpoint 172.31.0.1:51899 allowed-ips 10.88.1.1/32,192.168.177.0/24
 ip -n "$NAS" addr add 10.88.1.1/16 dev nkgtest; ip -n "$CLIENT" addr add 10.88.1.2/16 dev nkgtest
 ip -n "$NAS" link set nkgtest up; ip -n "$CLIENT" link set nkgtest up
 ip -n "$CLIENT" route add 192.168.177.0/24 dev nkgtest
