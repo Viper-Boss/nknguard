@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.23"
+  #define AppVersion "0.2.25"
 #endif
 #ifndef BinaryPath
   #define BinaryPath "..\..\NKNGuard-Windows.exe"

@@ -60,11 +60,19 @@ jittered backoff, and a refusal to park on a rendezvous more than 10 s ahead.
 
 **Compromised member.** The NAS verifies the device's signed identity and its
 local approved-device list. The owner can revoke that identity and remove its
-WireGuard peer. The former client still has the shared network secret, so a
-compromise of that secret calls for recreating the network and pairing all
-legitimate clients again. There is no automatic key rotation. Approval-mode
-tunnels are permitted once the device is approved; fine-grained traffic ACLs
-are not enforced by a firewall in this release.
+WireGuard peer. The former client still knows the shared join secret, so the
+owner should then rotate it from the dashboard: approved clients fetch the new
+secret over their pinned NKN address when they reconnect, a revoked one cannot.
+Rotation is manual and does not change device identities, WireGuard keys or
+the administrator password.
+
+**LAN access through the NAS.** Approval alone reaches the NAS, not the
+network behind it: forwarding on the tunnel interface is dropped by firewall
+rules. Subnet sharing opens it per device and per network, bound to the
+device identity, WireGuard key and a single tunnel address. The rules are
+checked every minute and reinstalled if another program removed them. An
+approved device can still reach every service of the NAS itself; there are no
+per-port rules.
 
 **Local privilege.** The daemon runs as root to manage the interface. The
 local control API is a Unix socket, mode 0660. The dashboard listens only on
@@ -89,8 +97,15 @@ are always argument vectors; nothing is ever passed to a shell.
 
 ## Updates
 
-NKNGuard has no self-update and no network message can trigger code download
-or execution. Releases publish SHA-256 sums; signed releases are planned.
+No message from a peer can trigger a download or execution. The NAS checks
+the project's GitHub releases by itself and, unless switched off, downloads the
+package for its architecture. It is accepted only with a valid Ed25519
+signature from the release key built into the binary and matching digests, and
+is installed only after the administrator confirms it. The Windows and Android
+clients check on request and leave the installation to the user. Android
+packages keep one signing certificate ([ANDROID_SIGNING.md](ANDROID_SIGNING.md));
+the Windows installer has no Authenticode signature yet. Every release lists
+SHA-256 sums.
 
 ## Reporting
 

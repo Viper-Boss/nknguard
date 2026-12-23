@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -15,6 +17,8 @@ type SubnetGrant struct {
 	DeviceID string `json:"device_id"`
 	IP       string `json:"ip"`
 	Key      string `json:"key"`
+	// Routes are the shared networks this device may reach.
+	Routes []string `json:"routes,omitempty"`
 }
 
 func checkSubnetPeer(p PeerConfig, grants []SubnetGrant) error {
@@ -30,6 +34,22 @@ func checkSubnetPeer(p PeerConfig, grants []SubnetGrant) error {
 			prefix, err := netip.ParsePrefix(value)
 			if err != nil || (!pinned && prefix.Contains(netip.MustParseAddr(g.IP))) {
 				return errors.New("子网授权地址冲突")
+			}
+		}
+	}
+	return nil
+}
+
+// checkGrantRoutes requires an explicit choice for every device: an empty list
+// must never be read as "everything".
+func checkGrantRoutes(grants []SubnetGrant, routes []string) error {
+	for _, g := range grants {
+		if len(g.Routes) == 0 {
+			return errors.New("请为每台获准的设备选择网段")
+		}
+		for i, route := range g.Routes {
+			if !slices.Contains(routes, route) || slices.Contains(g.Routes[:i], route) {
+				return fmt.Errorf("设备授权的网段 %s 不在共享范围内或重复", route)
 			}
 		}
 	}

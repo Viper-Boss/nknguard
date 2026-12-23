@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -11,14 +12,13 @@ import (
 )
 
 type fakeChain struct {
-	mu           sync.Mutex
-	subscribed   map[string]int
-	subscribes   []string
-	unsubscribes []string
-	failTopic    string
-	counts       map[string]int
-	countCalls   int
-	countErr     error
+	mu         sync.Mutex
+	subscribed map[string]int
+	subscribes []string
+	failTopic  string
+	counts     map[string]int
+	countCalls int
+	countErr   error
 }
 
 func newFakeChain() *fakeChain {
@@ -33,14 +33,6 @@ func (f *fakeChain) Subscribe(_ context.Context, topic string, blocks int) error
 	}
 	f.subscribed[topic] = blocks
 	f.subscribes = append(f.subscribes, topic)
-	return nil
-}
-
-func (f *fakeChain) Unsubscribe(_ context.Context, topic string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.subscribed, topic)
-	f.unsubscribes = append(f.unsubscribes, topic)
 	return nil
 }
 
@@ -88,23 +80,17 @@ func TestDeriveSeed(t *testing.T) {
 	}
 }
 
-func TestAlwaysEnabledOverridesLegacyChoiceAndKeepsDailyLimit(t *testing.T) {
+// Some earlier releases checked in despite a stored "off".
+func TestEarlierOptOutIsHonoured(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage-stats.json")
-	chain := newFakeChain()
-	old := &Reporter{Chain: chain, Path: path, DefaultEnabled: true}
-	if err := old.SetEnabled(context.Background(), false); err != nil {
+	if err := os.WriteFile(path, []byte(`{"enabled":false,"renewed":{"nknguard.usage.24h":"2026-01-01T00:00:00Z"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r := &Reporter{Chain: chain, Path: path, AlwaysEnabled: true}
-	if !r.Enabled() || !r.checkIn(context.Background()) {
-		t.Fatal("legacy disabled preference prevented automatic statistics")
-	}
-	if err := r.SetEnabled(context.Background(), false); err == nil || !r.Enabled() {
-		t.Fatal("legacy API disabled automatic statistics")
-	}
+	chain := newFakeChain()
+	r := &Reporter{Chain: chain, Path: path, DefaultEnabled: true}
 	r.checkIn(context.Background())
-	if len(chain.subscribes) != len(Windows) {
-		t.Fatalf("daily check-in limit lost: %d", len(chain.subscribes))
+	if r.Enabled() || len(chain.subscribes) != 0 {
+		t.Fatalf("opt-out ignored: %v", chain.subscribes)
 	}
 }
 
@@ -156,31 +142,39 @@ func TestFailedWindowIsRetriedAlone(t *testing.T) {
 	}
 }
 
-func TestDisableUnsubscribesAndStops(t *testing.T) {
+func TestDisableStopsSubmitting(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	path := filepath.Join(t.TempDir(), "usage-stats.json")
 	chain := newFakeChain()
 	r := &Reporter{Chain: chain, Path: path, DefaultEnabled: true, Now: func() time.Time { return now }}
 	r.checkIn(context.Background())
-	if err := r.SetEnabled(context.Background(), false); err != nil {
+	if err := r.SetEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	if len(chain.unsubscribes) != len(Windows) || len(chain.subscribed) != 0 {
-		t.Fatalf("not unsubscribed: %v", chain.unsubscribes)
+	now = now.Add(48 * time.Hour)
+	r.checkIn(context.Background())
+	if len(chain.subscribes) != len(Windows) {
+		t.Fatalf("renewed after opting out: %v", chain.subscribes)
 	}
 	// The choice survives a restart and overrides the default.
 	restarted := &Reporter{Chain: chain, Path: path, DefaultEnabled: true, Now: func() time.Time { return now }}
 	if restarted.Enabled() {
 		t.Fatal("disabled choice lost")
 	}
-	// Enabling again checks in at once, not after a day.
-	if err := restarted.SetEnabled(context.Background(), true); err != nil {
+	// Enabling again renews whatever is due, and only once a day.
+	if err := restarted.SetEnabled(true); err != nil {
 		t.Fatal(err)
 	}
 	chain.subscribes = nil
 	restarted.checkIn(context.Background())
 	if len(chain.subscribes) != len(Windows) {
 		t.Fatalf("re-enabled check-in: %v", chain.subscribes)
+	}
+	_ = restarted.SetEnabled(false)
+	_ = restarted.SetEnabled(true)
+	restarted.checkIn(context.Background())
+	if len(chain.subscribes) != len(Windows) {
+		t.Fatalf("toggling exceeded the daily limit: %v", chain.subscribes)
 	}
 }
 
@@ -250,7 +244,7 @@ func TestSharedFileKeepsTheOtherProcessChoice(t *testing.T) {
 	service := &Reporter{Chain: chain, Path: path, DefaultEnabled: true, Now: func() time.Time { return now }}
 	window := &Reporter{Chain: chain, Path: path, DefaultEnabled: true, Now: func() time.Time { return now }}
 	service.checkIn(context.Background())
-	if err := window.SetEnabled(context.Background(), false); err != nil {
+	if err := window.SetEnabled(false); err != nil {
 		t.Fatal(err)
 	}
 	chain.subscribes = nil

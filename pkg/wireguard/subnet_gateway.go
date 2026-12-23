@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -16,6 +17,12 @@ var interfaceToken = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
 func (m *LinuxManager) subnetChains() (string, string) {
 	digest := sha256.Sum256([]byte(m.ifaceName))
 	return fmt.Sprintf("NKG_F_%x", digest[:8]), fmt.Sprintf("NKG_N_%x", digest[:8])
+}
+
+// subnetInstall remembers the installed policy so that it can be verified.
+type subnetInstall struct {
+	routes, devices []string
+	rules           string
 }
 
 type linkedRoute struct {
@@ -59,6 +66,76 @@ func (m *LinuxManager) subnetEgress(ctx context.Context, routes []string) ([]str
 	return devices, nil
 }
 
+// subnetDevices checks the host's forwarding prerequisites.
+func (m *LinuxManager) subnetDevices(ctx context.Context, routes []string) ([]string, error) {
+	out, err := m.runner.Run(ctx, "sysctl", "-n", "net.ipv4.ip_forward")
+	if err != nil || strings.TrimSpace(out) != "1" {
+		return nil, errors.New("请先在 NAS 系统中开启 IPv4 转发（net.ipv4.ip_forward=1）")
+	}
+	return m.subnetEgress(ctx, routes)
+}
+
+// ownedRules lists one built-in chain in iptables-save syntax, reduced to the
+// rules that mention this interface's policy.
+func (m *LinuxManager) ownedRules(ctx context.Context, table, chain, owned string) ([]string, error) {
+	out, err := m.runner.Run(ctx, "iptables", "-w", "3", "-t", table, "-S", chain)
+	if err != nil {
+		return nil, err
+	}
+	var rules []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasSuffix(line, " -j "+owned) || strings.Contains(line, "nknguard:"+m.ifaceName+":nas-only") {
+			rules = append(rules, line)
+		}
+	}
+	return rules, nil
+}
+
+// subnetRules renders the live policy, including the order of the jumps
+// relative to the isolation rules. It carries no counters, so equal text means
+// an untouched policy.
+func (m *LinuxManager) subnetRules(ctx context.Context) (string, error) {
+	filter, nat := m.subnetChains()
+	var all []string
+	for _, c := range [][3]string{{"filter", "FORWARD", filter}, {"nat", "POSTROUTING", nat}} {
+		jumps, err := m.ownedRules(ctx, c[0], c[1], c[2])
+		if err != nil {
+			return "", err
+		}
+		all = append(all, jumps...)
+		exists, err := m.subnetChainExists(ctx, c[0], c[2])
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			continue
+		}
+		out, err := m.runner.Run(ctx, "iptables", "-w", "3", "-t", c[0], "-S", c[2])
+		if err != nil {
+			return "", err
+		}
+		all = append(all, out)
+	}
+	return strings.Join(all, "\n"), nil
+}
+
+// deleteJumps renders deletions for the jumps that are really there. Another
+// program may have flushed the built-in chain and left ours behind, and
+// iptables-restore rejects a whole batch over one missing rule.
+func (m *LinuxManager) deleteJumps(ctx context.Context, table, chain, owned string) (string, error) {
+	rules, err := m.ownedRules(ctx, table, chain, owned)
+	if err != nil {
+		return "", err
+	}
+	var conf strings.Builder
+	for _, rule := range rules {
+		if rest, ok := strings.CutPrefix(rule, "-A "); ok && strings.HasSuffix(rule, " -j "+owned) {
+			conf.WriteString("-D " + rest + "\n")
+		}
+	}
+	return conf.String(), nil
+}
+
 // SetSubnetPolicy allows authenticated tunnel clients to initiate traffic to
 // selected on-link networks. Conntrack limits replies, and SNAT returns them
 // through this host without a route on each LAN device.
@@ -68,7 +145,7 @@ func (m *LinuxManager) SetSubnetPolicy(ctx context.Context, overlay netip.Prefix
 	if !m.isolated || !interfaceToken.MatchString(m.ifaceName) || !overlay.IsValid() {
 		return errors.New("子网路由要求启用 NAS 转发隔离")
 	}
-	routes, err := ValidateSubnets(input, overlay)
+	routes, err := ValidateSharedSubnets(input, overlay)
 	if err != nil {
 		return err
 	}
@@ -80,17 +157,20 @@ func (m *LinuxManager) SetSubnetPolicy(ctx context.Context, overlay netip.Prefix
 	}
 	var devices []string
 	if len(routes) > 0 {
-		out, err := m.runner.Run(ctx, "sysctl", "-n", "net.ipv4.ip_forward")
-		if err != nil || strings.TrimSpace(out) != "1" {
-			return errors.New("请先在 NAS 系统中开启 IPv4 转发（net.ipv4.ip_forward=1）")
+		if err := checkGrantRoutes(grants, routes); err != nil {
+			return err
 		}
 		if err := m.verifySubnetGrants(ctx, overlay, grants); err != nil {
 			return err
 		}
-		devices, err = m.subnetEgress(ctx, routes)
+		devices, err = m.subnetDevices(ctx, routes)
 		if err != nil {
 			return err
 		}
+	}
+	// Closing the sharing relies on isolation just as much as opening it.
+	if _, err := m.ensureIsolationLocked(ctx); err != nil {
+		return err
 	}
 	if err := m.replaceSubnetPolicy(ctx, grants, routes, devices); err != nil {
 		return err
@@ -129,6 +209,7 @@ func (m *LinuxManager) replaceSubnetPolicy(ctx context.Context, grants []SubnetG
 	if err != nil {
 		return err
 	}
+	m.gateway = subnetInstall{}
 	if len(routes) == 0 && !filterExists && !natExists {
 		return nil
 	}
@@ -136,13 +217,20 @@ func (m *LinuxManager) replaceSubnetPolicy(ctx context.Context, grants []SubnetG
 		var conf strings.Builder
 		conf.WriteString("*filter\n")
 		if filterExists {
-			fmt.Fprintf(&conf, "-D FORWARD -i %s -j %s\n-D FORWARD -o %s -j %s\n-F %s\n-X %s\n", m.ifaceName, filter, m.ifaceName, filter, filter, filter)
+			jumps, err := m.deleteJumps(ctx, "filter", "FORWARD", filter)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(&conf, "%s-F %s\n-X %s\n", jumps, filter, filter)
 		}
 		if install {
 			fmt.Fprintf(&conf, "-N %s\n-I FORWARD 1 -i %s -j %s\n-I FORWARD 1 -o %s -j %s\n", filter, m.ifaceName, filter, m.ifaceName, filter)
 			for _, grant := range grants {
 				overlay := grant.IP + "/32"
 				for i, route := range routes {
+					if !slices.Contains(grant.Routes, route) {
+						continue
+					}
 					fmt.Fprintf(&conf, "-A %s -i %s -o %s -s %s -d %s -m conntrack --ctstate NEW,ESTABLISHED,RELATED --ctdir ORIGINAL -j ACCEPT\n", filter, m.ifaceName, devices[i], overlay, route)
 					fmt.Fprintf(&conf, "-A %s -i %s -o %s -s %s -d %s -m conntrack --ctstate ESTABLISHED,RELATED --ctdir REPLY -j ACCEPT\n", filter, devices[i], m.ifaceName, route, overlay)
 				}
@@ -165,13 +253,20 @@ func (m *LinuxManager) replaceSubnetPolicy(ctx context.Context, grants []SubnetG
 		var conf strings.Builder
 		conf.WriteString("*nat\n")
 		if natExists {
-			fmt.Fprintf(&conf, "-D POSTROUTING -j %s\n-F %s\n-X %s\n", nat, nat, nat)
+			jumps, err := m.deleteJumps(ctx, "nat", "POSTROUTING", nat)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(&conf, "%s-F %s\n-X %s\n", jumps, nat, nat)
 		}
 		if len(routes) > 0 {
 			fmt.Fprintf(&conf, "-N %s\n-I POSTROUTING 1 -j %s\n", nat, nat)
 			for _, grant := range grants {
 				overlay := grant.IP + "/32"
 				for i, route := range routes {
+					if !slices.Contains(grant.Routes, route) {
+						continue
+					}
 					fmt.Fprintf(&conf, "-A %s -o %s -s %s -d %s -j MASQUERADE\n", nat, devices[i], overlay, route)
 				}
 			}
@@ -181,8 +276,16 @@ func (m *LinuxManager) replaceSubnetPolicy(ctx context.Context, grants []SubnetG
 			return err
 		}
 	}
-	if len(routes) > 0 {
-		return applyFilter(true)
+	if len(routes) == 0 {
+		return nil
 	}
+	if err := applyFilter(true); err != nil {
+		return err
+	}
+	rules, err := m.subnetRules(ctx)
+	if err != nil {
+		return err
+	}
+	m.gateway = subnetInstall{routes: routes, devices: devices, rules: rules}
 	return nil
 }

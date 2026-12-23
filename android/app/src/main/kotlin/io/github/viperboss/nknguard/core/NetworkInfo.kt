@@ -46,10 +46,12 @@ object NetworkInfo {
         val out = JSONObject().put("network_handle", physical?.networkHandle?.toString() ?: "")
         val properties: LinkProperties? = physical?.let { manager?.getLinkProperties(it) }
         val hosts = linkedSetOf<String>()
+        val prefixes = JSONArray()
         for (link in properties?.linkAddresses.orEmpty()) {
             val address = link.address
             if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isAnyLocalAddress) continue
             hosts.add(hostAddress(address))
+            if (address !is Inet6Address) prefixes.put("${hostAddress(address)}/${link.prefixLength}")
         }
         if (physical != null) {
             // Some ROMs omit usable addresses from LinkProperties. Binding
@@ -71,6 +73,7 @@ object NetworkInfo {
         val dns = JSONArray()
         properties?.dnsServers.orEmpty().forEach { dns.put(hostAddress(it)) }
         out.put("local_addresses", JSONArray(hosts.toList()))
+        out.put("local_prefixes", prefixes)
         out.put("dns_servers", dns)
         return out
     }

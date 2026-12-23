@@ -25,9 +25,11 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import io.github.viperboss.nknguard.NkgApp
+import io.github.viperboss.nknguard.core.NetworkInfo
 import io.github.viperboss.nknguard.core.StatusRecovery
 import io.github.viperboss.nknguard.vpn.NkgVpnService
 import org.json.JSONObject
@@ -55,6 +57,8 @@ class MainActivity : Activity(), NkgApp.Listener {
     private lateinit var forgetButton: Button
     private lateinit var usageCounts: TextView
     private lateinit var usageNote: TextView
+    private lateinit var usageSwitch: Switch
+    private var usageUpdating = false
     private lateinit var nasCards: LinearLayout
     private lateinit var connectionScene: ConnectionSceneView
     private lateinit var natGauge: NatGaugeView
@@ -295,12 +299,40 @@ class MainActivity : Activity(), NkgApp.Listener {
         }.apply { isDaemon = true }.start()
     }
 
+    private fun onUsageSwitched(enabled: Boolean) {
+        if (usageUpdating) return
+        usageSwitch.isEnabled = false
+        Thread {
+            try {
+                app.ensureCore()
+                val result = app.core.call("usage_set", JSONObject().put("enabled", enabled), timeoutMillis = 35_000)
+                main.post {
+                    renderUsage(result)
+                    toast(if (enabled) "已开启匿名统计" else "已关闭，不再提交统计")
+                }
+            } catch (error: Exception) {
+                main.post {
+                    setUsageSwitch(!enabled)
+                    toast(error.message ?: error.toString())
+                }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun setUsageSwitch(checked: Boolean) {
+        usageUpdating = true
+        usageSwitch.isChecked = checked
+        usageUpdating = false
+        usageSwitch.isEnabled = true
+    }
+
     private fun renderUsage(result: JSONObject) {
         if (!::usageCounts.isInitialized) return
         val counts = result.optJSONObject("counts") ?: JSONObject()
         fun count(key: String) = if (!counts.has(key) || counts.isNull(key)) "—" else counts.optLong(key).toString()
         usageCounts.text = "24 小时  ${count("day")}     30 天  ${count("month")}     90 天  ${count("quarter")}"
         val enabled = result.optBoolean("enabled")
+        setUsageSwitch(enabled)
         val lastCheckIn = result.optString("last_check_in")
         usageNote.text = buildString {
             append(
@@ -458,10 +490,18 @@ class MainActivity : Activity(), NkgApp.Listener {
         }.show()
     }
 
+    private fun lines(source: JSONObject, key: String): String {
+        val values = source.optJSONArray(key) ?: return ""
+        return (0 until values.length()).joinToString("\n") { values.getString(it) }
+    }
+
     private fun editSubnets(id: String) {
         background {
             app.ensureCore()
-            val routes = app.core.call("subnets").optJSONArray("routes")
+            app.core.call("network", NetworkInfo.describe(this))
+            val current = app.core.call("subnets")
+            val routes = current.optJSONArray("routes")
+            val conflicts = lines(current, "conflicts")
             val value = if (routes == null) "" else (0 until routes.length()).joinToString("\n") { routes.getString(it) }
             main.post {
                 if (app.nasRegistry.active().id != id) return@post
@@ -471,14 +511,18 @@ class MainActivity : Activity(), NkgApp.Listener {
                 }
                 AlertDialog.Builder(this)
                     .setTitle("子网路由")
-                    .setMessage("输入 NAS 已共享的网段，每行一条。断开后修改，留空即关闭。")
+                    .setMessage("输入 NAS 允许这台手机访问的网段，每行一条。断开后修改，留空即关闭。" + if (conflicts.isEmpty()) "" else "\n\n$conflicts")
                     .setView(input)
                     .setNegativeButton("取消", null)
                     .setPositiveButton("保存") { _, _ ->
                         if (app.nasRegistry.active().id != id) return@setPositiveButton
                         background {
-                            app.core.call("subnets", JSONObject().put("routes", input.text.toString()))
-                            main.post { toast("已保存，连接后生效") }
+                            val saved = app.core.call("subnets", JSONObject().put("routes", input.text.toString()))
+                            val overlaps = lines(saved, "conflicts")
+                            main.post {
+                                if (overlaps.isEmpty()) toast("已保存，连接后生效")
+                                else AlertDialog.Builder(this).setTitle("已保存，请留意网段重叠").setMessage(overlaps).setPositiveButton("知道了", null).show()
+                            }
                         }
                     }.show()
             }
@@ -775,8 +819,17 @@ class MainActivity : Activity(), NkgApp.Listener {
             setTextColor(palette.muted)
         }
         usageCard.addView(usageNote)
+        usageSwitch = Switch(this).apply {
+            text = "参与匿名使用人数统计"
+            textSize = 14f
+            setTextColor(palette.text)
+            isEnabled = false
+            setPadding(0, dp(10), 0, 0)
+            setOnCheckedChangeListener { _, checked -> onUsageSwitched(checked) }
+        }
+        usageCard.addView(usageSwitch)
         usageCard.addView(TextView(this).apply {
-            text = "自动参与匿名使用人数统计，每天最多提交 3 个零手续费 NKN 链上订阅。使用独立派生的统计公钥，不上传设备名、配对、文件或流量信息。点按人数可刷新。"
+            text = "开启时每天最多提交 3 个零手续费 NKN 链上订阅，公开一个独立派生的匿名公钥，不含设备名、配对、文件或流量信息。关闭后不再提交，已有订阅自然到期。点按人数可刷新。"
             textSize = 11f
             setTextColor(palette.muted)
             setPadding(0, dp(6), 0, 0)

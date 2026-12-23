@@ -202,6 +202,9 @@ function renderUsage(status) {
   currentUsage = status;
   window.dispatchEvent(new CustomEvent('nknguard-usage', {detail: status}));
   const counts = status.counts || {};
+  const toggle = byId('usage-enabled');
+  toggle.checked = !!status.enabled;
+  toggle.disabled = false;
   const missing = ['day','month','quarter'].filter(key => typeof counts[key] !== 'number').length;
   byId('network-usage-message').textContent = missing ? `${missing} 项暂未读取成功，可稍后刷新` : '统计已更新';
 }
@@ -221,6 +224,24 @@ async function refreshUsage(force) {
     button.disabled = false;
   }
 }
+async function setUsage(event) {
+  const toggle = event.target;
+  const enabled = toggle.checked;
+  const message = byId('usage-switch-message');
+  toggle.disabled = true;
+  message.textContent = '正在保存…';
+  try {
+    const response = await dashboardFetch('/api/usage', {method:'POST', headers:{'Content-Type':'application/json','X-NKNGuard-UI':'1'}, body:JSON.stringify({enabled})});
+    if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
+    renderUsage(await response.json());
+    message.textContent = enabled ? '已开启' : '已关闭，不再提交统计';
+  } catch (error) {
+    toggle.checked = !enabled;
+    toggle.disabled = false;
+    message.textContent = `操作失败：${error.message}`;
+  }
+}
+byId('usage-enabled').addEventListener('change', setUsage);
 byId('refresh-usage').addEventListener('click', () => refreshUsage(true));
 
 async function postAction(route) {
