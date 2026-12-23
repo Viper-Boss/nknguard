@@ -27,6 +27,7 @@ type WindowsManager struct {
 	dir           string
 	mu            sync.Mutex
 	current       InterfaceConfig
+	clientSubnets []string
 	applied       bool
 	serviceExists func(string) (bool, error)
 }
@@ -255,19 +256,6 @@ func (m *WindowsManager) AddPeer(ctx context.Context, peer PeerConfig) error {
 		}
 	}
 	m.current.Peers = append(m.current.Peers, peer)
-	return nil
-}
-
-func (m *WindowsManager) SetClientSubnets(ctx context.Context, routes []string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, route := range routes {
-		_, err := m.runner.Run(ctx, "netsh.exe", "interface", "ipv4", "add", "route",
-			"prefix="+route, "interface="+m.name, "store=active")
-		if err != nil {
-			return fmt.Errorf("无法安装子网路由 %s: %w", route, err)
-		}
-	}
 	return nil
 }
 

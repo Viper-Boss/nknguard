@@ -5,8 +5,10 @@ package wireguard
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +32,64 @@ func TestWindowsDownMustConfirmServiceRemoval(t *testing.T) {
 			t.Fatal("uninstall exit code accepted without service removal")
 		}
 	}
+}
+
+type windowsSubnetRunner struct {
+	windowsRunner
+	calls []string
+}
+
+func (r *windowsSubnetRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	if name != "netsh.exe" {
+		return r.windowsRunner.Run(ctx, name, args...)
+	}
+	r.calls = append(r.calls, strings.Join(args, " "))
+	return "", nil
+}
+
+func TestWindowsClientSubnetsPreferLANAndReconcileLeftovers(t *testing.T) {
+	runner := &windowsSubnetRunner{}
+	m := &WindowsManager{runner: runner, name: "nknguard", current: InterfaceConfig{Address: "10.88.12.2/16"}}
+	overlay := netip.MustParsePrefix("10.88.0.0/16")
+	home := netip.MustParsePrefix("192.168.120.0/24")
+	other := netip.MustParsePrefix("192.168.122.0/24")
+	device := netip.MustParsePrefix("192.168.120.15/32")
+	desired := []string{home.String(), other.String(), device.String()}
+	rows := []windowsSubnetRoute{
+		{prefix: overlay, ifIndex: 17, direct: true, metric: 256},
+		{prefix: home, ifIndex: 9, direct: true, metric: 256},
+		{prefix: home, ifIndex: 17, direct: true, manual: true, metric: 0},
+		{prefix: netip.MustParsePrefix("192.168.121.0/24"), ifIndex: 17, direct: true, manual: true, metric: 0},
+		{prefix: netip.MustParsePrefix("192.168.121.255/32"), ifIndex: 17, direct: true, metric: 256},
+		{prefix: other, ifIndex: 17, direct: true, manual: true, metric: 100},
+		{prefix: other, ifIndex: 9, manual: true, metric: 0}, // via a gateway
+	}
+	check := func(wanted ...string) {
+		t.Helper()
+		if err := m.reconcileClientSubnets(t.Context(), overlay, desired, 17, rows); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(runner.calls, wanted) {
+			t.Fatalf("route changes = %q, want %q", runner.calls, wanted)
+		}
+		runner.calls = nil
+	}
+	check(
+		"interface ipv4 delete route prefix=192.168.120.0/24 interface=nknguard store=active",
+		"interface ipv4 delete route prefix=192.168.121.0/24 interface=nknguard store=active",
+		"interface ipv4 set route prefix=192.168.122.0/24 interface=nknguard metric=20880 store=active",
+		"interface ipv4 add route prefix=192.168.120.15/32 interface=nknguard metric=20880 store=active",
+	)
+	rows = []windowsSubnetRoute{
+		{prefix: device, ifIndex: 17, direct: true, manual: true, metric: 20880},
+		{prefix: other, ifIndex: 17, direct: true, manual: true, metric: 20880},
+	}
+	check("interface ipv4 add route prefix=192.168.120.0/24 interface=nknguard metric=20880 store=active")
+	rows = append(rows,
+		windowsSubnetRoute{prefix: home, ifIndex: 17, direct: true, manual: true, metric: 20880},
+		windowsSubnetRoute{prefix: home, ifIndex: 9, direct: true, metric: 256},
+	)
+	check("interface ipv4 delete route prefix=192.168.120.0/24 interface=nknguard store=active")
 }
 
 func TestWindowsDownWithoutToolsRequiresVerifiedAbsence(t *testing.T) {

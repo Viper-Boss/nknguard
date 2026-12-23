@@ -39,6 +39,29 @@ type subnetGateway struct {
 type forwardingKeeper interface {
 	MaintainForwarding(context.Context) (bool, error)
 }
+
+type clientSubnetMaintainer interface {
+	MaintainClientSubnets(context.Context) error
+}
+
+func maintainClientSubnets(ctx context.Context, maintainer clientSubnetMaintainer, logger *slog.Logger) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	failed := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			err := maintainer.MaintainClientSubnets(ctx)
+			if err != nil && !failed && ctx.Err() == nil {
+				logger.Warn("检查客户端子网路由失败，将重试", "component", "wireguard", "error", err)
+			}
+			failed = err != nil
+		}
+	}
+}
+
 type subnetDevice struct {
 	ID, Name, IP string
 	Selected     bool

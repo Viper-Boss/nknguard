@@ -243,6 +243,9 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 			if err := client.SetClientSubnets(runCtx, controller.Config.SubnetRoutes); err != nil {
 				return err
 			}
+			if maintainer, ok := wg.(clientSubnetMaintainer); ok && len(controller.Config.SubnetRoutes) > 0 {
+				go maintainClientSubnets(runCtx, maintainer, logger)
+			}
 		}
 	}
 	if gateway, ok := wg.(subnetPolicy); ok && current.IsOwner && cfg.Pairing.ApprovalRequired {
