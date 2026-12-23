@@ -111,6 +111,8 @@ type clientUI struct {
 	usageMonth   *walk.Label
 	usageQuarter *walk.Label
 	usageNote    *walk.Label
+	usageCheck   *walk.CheckBox
+	usageLoading bool
 
 	buttons []*flatButton
 }
@@ -355,7 +357,14 @@ func (u *clientUI) create() error {
 							usageColumn("90 天", &u.usageQuarter, walk.RGB(0x7a, 0x4d, 0xd8)),
 							ui.HSpacer{},
 						),
-						muted("自动参与匿名使用人数统计，每天最多提交 3 个零手续费 NKN 链上订阅。\n使用独立派生的统计公钥，不上传设备名、配对、文件或流量信息。"),
+						ui.CheckBox{
+							AssignTo:         &u.usageCheck,
+							Font:             font(10, false),
+							Text:             "参与匿名使用人数统计",
+							Enabled:          false,
+							OnCheckedChanged: u.onUsageToggled,
+						},
+						muted("开启时每天最多提交 3 个零手续费 NKN 链上订阅，公开一个独立派生的匿名公钥，\n不含设备名、配对、文件或流量信息。关闭后不再提交，已有订阅自然到期。"),
 						row(
 							ui.Label{Font: font(10, false), AssignTo: &u.usageNote, Text: "正在读取…", TextColor: colorMuted, EllipsisMode: ui.EllipsisEnd},
 							ui.HSpacer{},
@@ -676,7 +685,8 @@ func (u *clientUI) editSubnets() {
 		AssignTo: &dialog, Title: "子网路由", MinSize: ui.Size{Width: 430, Height: 235},
 		Layout: ui.VBox{},
 		Children: []ui.Widget{
-			ui.Label{Text: "输入 NAS 已共享的 IPv4 网段，每行一条。留空关闭。"},
+			ui.Label{Text: "输入 NAS 允许这台电脑访问的 IPv4 网段，每行一条。留空关闭。"},
+			ui.Label{Text: strings.Join(subnetWarnings(u.w.globals, routes), "\n"), TextColor: colorBad, Visible: len(subnetWarnings(u.w.globals, routes)) > 0},
 			ui.TextEdit{AssignTo: &input, Text: strings.Join(routes, "\r\n"), MinSize: ui.Size{Height: 84}},
 			ui.Composite{Layout: ui.HBox{MarginsZero: true}, Children: []ui.Widget{
 				ui.HSpacer{},
@@ -686,9 +696,13 @@ func (u *clientUI) editSubnets() {
 					if len(args) == 0 {
 						args = []string{"--clear"}
 					}
-					if _, err := clientSubnets(u.w.globals, args, io.Discard); err != nil {
+					saved, err := clientSubnets(u.w.globals, args, io.Discard)
+					if err != nil {
 						walk.MsgBox(dialog, "无法保存", err.Error(), walk.MsgBoxIconWarning)
 						return
+					}
+					if warnings := subnetWarnings(u.w.globals, saved); len(warnings) > 0 {
+						walk.MsgBox(dialog, "已保存，请留意网段重叠", strings.Join(warnings, "\n\n"), walk.MsgBoxIconInformation)
 					}
 					dialog.Accept()
 				}},
@@ -898,6 +912,9 @@ func (u *clientUI) render(state map[string]any) {
 	scope := "NAS 地址 " + orDash(stateText(state, "allowed_cidr"))
 	if routes := stateText(state, "subnet_routes"); routes != "" {
 		scope += " · 子网 " + routes
+		if overlap, _ := state["subnet_overlap"].(bool); overlap {
+			scope += "（与当前网络重叠，见“子网路由”）"
+		}
 	}
 	if stateText(state, "path") == "nkn-relay" {
 		scope += "；后台自动重试直连（最长间隔 2 分钟）"
@@ -999,6 +1016,26 @@ func (u *clientUI) refreshUsage(force bool) {
 	u.mw.Synchronize(func() { u.renderUsage(status) })
 }
 
+func (u *clientUI) onUsageToggled() {
+	if u.usageLoading || u.w.usage == nil {
+		return
+	}
+	enabled := u.usageCheck.Checked()
+	u.usageCheck.SetEnabled(false)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		err := u.w.usage.SetEnabled(enabled)
+		status := u.w.usage.Status(ctx, false)
+		u.mw.Synchronize(func() {
+			u.renderUsage(status)
+			if err != nil {
+				setText(u.usageNote, "操作失败："+err.Error())
+			}
+		})
+	}()
+}
+
 func (u *clientUI) renderUsage(status usagestats.Status) {
 	count := func(value *int) string {
 		if value == nil {
@@ -1009,6 +1046,10 @@ func (u *clientUI) renderUsage(status usagestats.Status) {
 	setText(u.usageDay, count(status.Counts.Day))
 	setText(u.usageMonth, count(status.Counts.Month))
 	setText(u.usageQuarter, count(status.Counts.Quarter))
+	u.usageLoading = true
+	u.usageCheck.SetChecked(status.Enabled)
+	u.usageLoading = false
+	u.usageCheck.SetEnabled(true)
 	var note string
 	switch {
 	case !status.Enabled:

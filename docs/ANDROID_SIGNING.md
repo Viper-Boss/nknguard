@@ -1,4 +1,6 @@
-# Android 预览包的固定签名
+# Android 固定签名
+
+从 0.2.6 起，对外发布的 APK 都使用同一证书，可以覆盖安装并保留配对。
 
 2026-10-09 交付的 `NKNGuard-Android-0.2.6.apk` 已由维护者固定预览证书重新签名。
 包名为 `io.github.viperboss.nknguard.debug`，versionCode 为 7。

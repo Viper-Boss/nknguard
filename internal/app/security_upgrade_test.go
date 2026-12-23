@@ -123,12 +123,18 @@ func TestSubnetGrantLifecycle(t *testing.T) {
 		t.Fatal("legacy policy opened")
 	}
 	g.grants = []wireguard.SubnetGrant{{DeviceID: "client", IP: "10.88.1.2", Key: "key"}}
-	for _, v := range [][]string{nil, {"other"}, {"unknown"}, {"client", "client"}} {
+	all := func(ids ...string) (out []subnetAccess) {
+		for _, id := range ids {
+			out = append(out, subnetAccess{Device: id})
+		}
+		return out
+	}
+	for _, v := range [][]subnetAccess{nil, all("other"), all("unknown"), all("client", "client")} {
 		if g.save(t.Context(), routes, v) == nil {
 			t.Fatal("unapproved grant")
 		}
 	}
-	if err := g.save(t.Context(), routes, []string{"client"}); err != nil {
+	if err := g.save(t.Context(), routes, all("client")); err != nil {
 		t.Fatal(err)
 	}
 	if !g.active || len(p.grants) != 1 {

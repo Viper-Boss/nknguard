@@ -94,9 +94,14 @@ no_() { if reach "$1"; then echo "FAIL: $1 reachable ($2)"; exit 1; fi; echo "ok
 policy enable
 yes_ 10.88.1.1 "the NAS itself"
 yes_ 192.168.177.2 "shared host"
-no_ 192.168.177.3 "host outside the shared /32"
+no_ 192.168.177.3 "host granted to another device only"
 policy count
 echo "ok   access counters"
+policy widen
+yes_ 192.168.177.3 "after granting this device the whole network"
+policy enable
+yes_ 192.168.177.2 "still granted after narrowing"
+no_ 192.168.177.3 "after narrowing this device again"
 policy disable
 yes_ 10.88.1.1 "the NAS after closing the share"
 no_ 192.168.177.2 "share closed"

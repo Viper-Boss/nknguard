@@ -230,14 +230,14 @@
           <form id="subnet-form">
             <label for="subnet-routes">共享范围</label>
             <textarea id="subnet-routes" placeholder="192.168.120.0/24" rows="4" maxlength="512" spellcheck="false" disabled></textarea>
-            <fieldset class="subnet-access"><legend>允许访问的设备</legend><div id="subnet-devices"></div></fieldset>
+            <fieldset class="subnet-access"><legend>按设备授权网段</legend><div id="subnet-devices"></div></fieldset>
             <div class="button-row">
               <button type="submit" class="primary-button" id="subnet-save" disabled>应用共享范围</button>
               <button type="button" class="secondary-button" id="subnet-disable" disabled>关闭转发</button>
             </div>
             <p id="subnet-result" role="status"></p>
           </form>
-          <p>客户端需添加相同网段后重新连接。仅勾选的设备可访问共享范围。更换密钥或隧道地址前请先取消授权。访问计数及授权变更可在日志中查看。</p>
+          <p>先填写共享范围，再为每台设备勾选可以访问的网段。范围可以互相包含，例如给电脑整个网段，只给手机其中一台打印机。客户端需添加自己获准的网段后重新连接。更换密钥或隧道地址前请先取消授权。访问计数及授权变更可在日志中查看。</p>
         </section>
       </section>
       <section id="logs" class="view"><div class="section-head"><div><h2>运行日志</h2><p>仅保留最近 2000 行内存日志（每行最多 4 KB），退出清空，不持续写入硬盘</p></div><button class="secondary-button" id="refresh-logs">刷新日志</button></div><section class="panel log-panel"><pre id="log-lines">正在读取日志…</pre></section></section>
@@ -246,7 +246,7 @@
 <p>先撤销不再信任的设备，再确认所有保留设备均已升级。轮换会短暂断开隧道、注销管理会话并使旧配对码失效。支持轮换的客户端下次连接时可领取新凭据。旧版需重新配对。</p>
 <form id="rotate-form"><label>当前管理密码<input id="rotate-password" type="password" autocomplete="current-password" required></label>
 <button type="submit" class="secondary-button">轮换加入凭据</button><span id="rotate-result" role="status"></span></form></section>
-<section class="panel usage-settings"><h3>隐私与统计</h3><p>自动参与匿名使用人数统计，每天向 NKN 链提交最多 3 个零手续费订阅。使用独立派生的统计公钥，不上传设备名、配对、文件或流量信息。NKN 节点仍能看到连接 IP。</p></section></section>
+<section class="panel usage-settings"><h3>隐私与统计</h3><p>开启时每天向 NKN 链提交最多 3 个零手续费订阅，公开一个独立派生的匿名公钥，不含设备名、配对、文件或流量信息。提交时 NKN 节点能看到连接 IP。关闭后不再提交，已有订阅自然到期；人数仍可查看，连接与更新不受影响。</p><label class="update-preference"><input type="checkbox" id="usage-enabled" disabled> 参与匿名使用人数统计</label><span id="usage-switch-message" role="status"></span></section></section>
       <section id="updates" class="view"><div class="section-head"><div><h2>系统更新</h2><p>自动下载，确认后安装，保留设备身份与配对</p></div><span class="pill neutral" id="update-version">正在读取版本…</span></div><section class="panel"><div class="panel-head"><div><h3>GitHub 发布版本</h3><p>后台检查正式版，自动下载并验签；点击后才安装</p></div><button class="primary-button" id="check-update">检查更新</button></div><div class="update-ready-card"><div><span class="pill neutral" id="download-state">等待检查</span><h3 id="download-version">更新准备</h3><p id="download-message">后台下载完成后，可直接点击更新。</p></div><progress id="update-progress" max="100" value="0" hidden aria-label="更新下载进度"></progress><div class="update-actions"><button class="primary-button" id="apply-update" disabled>立即更新</button><button class="secondary-button" id="download-update">下载 / 重试</button></div></div><label class="update-preference"><input type="checkbox" id="auto-download" checked> 自动下载正式版更新包</label><p><a class="text-button" href="https://github.com/Viper-Boss/nknguard/releases" target="_blank" rel="noopener noreferrer">前往发布页下载安装包 ↗</a></p></section><section class="panel password-panel"><h3>上传安装包更新</h3><p>选择发布页中的 NAS-Update 更新包（.zip），架构必须与上方显示一致。更新包经过发布签名和完整性检查后才会安装；独立服务启动失败会恢复上一版。</p><div class="package-picker"><input id="update-file" type="file" accept=".zip,application/zip" hidden><button id="choose-update" type="button" class="primary-button">选择安装包</button><span id="update-filename">尚未选择更新包</span></div><button class="primary-button" id="upload-update">上传并更新</button><p id="update-message" role="status" aria-live="polite">更新会短暂重启服务，配置和配对会保留。</p></section></section>
       <section id="support" class="view support-page" aria-label="赞赏作者">
 <div class="support-hero"><span class="support-heart" aria-hidden="true">♡</span><h2>让连接更自由，<br>让更新继续发生。</h2><p>NKNGuard 的开发需要 AI 算力、测试设备和时间。如果它帮你连上了自己的 NAS，欢迎请作者喝杯咖啡，支持下一次更新。<strong>金额随意，心意就好。</strong></p></div>

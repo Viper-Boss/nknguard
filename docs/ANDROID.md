@@ -89,8 +89,8 @@ cd android
 
 GitHub Actions 的 `android` 工作流在每次相关改动时运行核心测试、构建所有 ABI 的核心和
 debug APK，并上传为构件 `NKNGuard-android-debug`。debug APK 由 CI 临时 debug 密钥签名，
-不同次构建之间不能覆盖安装（需先卸载）；正式发布需要另行配置 release 签名密钥，
-密钥不得提交到仓库。
+不同次构建之间不能覆盖安装。正式版由维护者用固定证书重新签名后发布，可以覆盖安装并保留配对，
+见 [ANDROID_SIGNING.md](ANDROID_SIGNING.md)。
 
 ## 使用
 

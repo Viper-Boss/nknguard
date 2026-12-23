@@ -43,3 +43,12 @@ func clientSubnets(g globals, args []string, out io.Writer) ([]string, error) {
 	}
 	return routes, store.SaveSubnets(member.NetworkID, member.DeviceID, routes)
 }
+
+// subnetWarnings names routes that overlap a network this computer is on.
+func subnetWarnings(g globals, routes []string) []string {
+	cfg, _, err := loadConfig(g)
+	if err != nil || len(routes) == 0 {
+		return nil
+	}
+	return wireguard.SubnetConflicts(routes, wireguard.LocalPrefixes(cfg.OverlayPrefix()))
+}

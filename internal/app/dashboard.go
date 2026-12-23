@@ -75,9 +75,9 @@ func (d *Daemon) ServeDashboard(ctx context.Context) (io.Closer, error) {
 			http.Error(w, "usage statistics unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
-		if err := d.Usage.SetEnabled(ctx, *request.Enabled); err != nil {
+		if err := d.Usage.SetEnabled(*request.Enabled); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

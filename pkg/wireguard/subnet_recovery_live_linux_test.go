@@ -55,7 +55,7 @@ func TestLiveForwardingRepair(t *testing.T) {
 	if err := m.SetNASOnlyPolicy(ctx); err != nil {
 		t.Fatal(err)
 	}
-	grants := []SubnetGrant{{DeviceID: "a", IP: "10.88.1.2", Key: strings.Repeat("A", 43) + "="}}
+	grants := []SubnetGrant{{DeviceID: "a", IP: "10.88.1.2", Key: strings.Repeat("A", 43) + "=", Routes: []string{"192.168.120.0/24"}}}
 	open := func() {
 		t.Helper()
 		if err := m.SetSubnetPolicy(ctx, netip.MustParsePrefix("10.88.0.0/16"), []string{"192.168.120.0/24"}, grants); err != nil {

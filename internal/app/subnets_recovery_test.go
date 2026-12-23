@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/Viper-Boss/nknguard/internal/state"
@@ -44,7 +45,7 @@ func newRecoveryGateway(t *testing.T, policy *flakyPolicy) *subnetGateway {
 		t.Fatal(err)
 	}
 	if err := store.SaveGateway(state.Subnets{NetworkID: "n", DeviceID: "o", Routes: []string{"192.168.120.0/24"}, Grants: []wireguard.SubnetGrant{
-		{DeviceID: "a", IP: "10.88.1.2", Key: "one"}, {DeviceID: "b", IP: "10.88.1.3", Key: "two"},
+		{DeviceID: "a", IP: "10.88.1.2", Key: "one", Routes: []string{"192.168.120.0/24"}}, {DeviceID: "b", IP: "10.88.1.3", Key: "two", Routes: []string{"192.168.120.0/24"}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -142,4 +143,45 @@ func TestDisabledSharingIsNotRetried(t *testing.T) {
 	if g.active || g.failures != 0 || len(p.open) != 0 {
 		t.Fatal("disabled sharing came back")
 	}
+}
+
+func TestDevicesReceiveTheirOwnRoutes(t *testing.T) {
+	p := &flakyPolicy{}
+	g := newRecoveryGateway(t, p)
+	g.restore(t.Context())
+	lan, printer := "192.168.120.0/24", "192.168.120.15/32"
+	pick := func(routes ...string) *[]string { return &routes }
+	shared := []string{lan, printer}
+	for name, access := range map[string][]subnetAccess{
+		"nothing chosen": {{Device: "a", Routes: pick()}},
+		"not shared":     {{Device: "a", Routes: pick("192.168.1.0/24")}},
+	} {
+		if g.save(t.Context(), shared, access) == nil {
+			t.Fatal("accepted", name)
+		}
+	}
+	if err := g.save(t.Context(), shared, []subnetAccess{{Device: "a", Routes: pick(printer, printer)}, {Device: "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(id string, want ...string) {
+		t.Helper()
+		for _, grant := range p.open {
+			if grant.DeviceID == id && slices.Equal(grant.Routes, want) {
+				return
+			}
+		}
+		t.Fatalf("%s should have %v: %+v", id, want, p.open)
+	}
+	check("a", printer)
+	check("b", lan, printer)
+	// The choice survives a restart, and removing b leaves a's alone.
+	g.restore(t.Context())
+	check("a", printer)
+	if err := g.remove(t.Context(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.open) != 1 {
+		t.Fatal(p.open)
+	}
+	check("a", printer)
 }

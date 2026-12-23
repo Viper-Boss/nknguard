@@ -48,8 +48,8 @@ pairing:
   approval_required: true
 
 # 匿名统计最近 24 小时 / 30 天 / 90 天的活跃安装数（NKN 链上零手续费订阅，
-# 不上传设备名、文件、配对或流量；NKN 节点仍能看到连接 IP）。自动启用。
-# enabled 字段仅兼容旧配置，即使设为 false 也不再关闭统计。
+# 不上传设备名、文件、配对或流量；NKN 节点仍能看到连接 IP）。
+# 设为 false 关闭。管理面板中的开关一经使用即优先于此处。
 usage_stats:
   enabled: true
 

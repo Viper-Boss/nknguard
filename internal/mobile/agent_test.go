@@ -493,13 +493,6 @@ func (c *usageChain) Subscribe(_ context.Context, topic string, _ int) error {
 	return nil
 }
 
-func (c *usageChain) Unsubscribe(_ context.Context, topic string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.topics, topic)
-	return nil
-}
-
 func (c *usageChain) Count(_ context.Context, topic string) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -545,23 +538,14 @@ func TestUsageStatistics(t *testing.T) {
 	if !status.Enabled || status.Address != "usage-key" {
 		t.Fatalf("status = %+v", status)
 	}
-	if _, errText := p.call("usage_set", map[string]bool{"enabled": false}); errText == "" {
-		t.Fatal("application policy disabled")
-	}
-	p.must("usage", nil, &status)
-	if !status.Enabled {
-		t.Fatal("statistics unexpectedly disabled")
-	}
-	chain.mu.Lock()
-	left := len(chain.topics)
-	chain.mu.Unlock()
-	if left != len(usagestats.Windows) {
-		t.Fatalf("subscriptions were removed: %d topics", left)
+	p.must("usage_set", map[string]bool{"enabled": false}, &status)
+	if status.Enabled {
+		t.Fatal("switch ignored")
 	}
 	// A second init (after pairing) does not start a second reporter.
 	p.must("init", map[string]any{}, nil)
 	p.must("usage", nil, &status)
-	if !status.Enabled {
-		t.Fatal("automatic statistics policy lost after reinitialization")
+	if status.Enabled {
+		t.Fatal("opt-out lost after reinitialization")
 	}
 }

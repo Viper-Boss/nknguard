@@ -75,6 +75,7 @@ func (w *clientWindow) snapshot() map[string]any {
 		result["network_id"] = current.NetworkID
 		if routes, loadErr := state.New(cfg.Paths.StateDir).LoadSubnets(current.NetworkID, current.DeviceID); loadErr == nil {
 			result["subnet_routes"] = strings.Join(routes, "、")
+			result["subnet_overlap"] = len(wireguard.SubnetConflicts(routes, wireguard.LocalPrefixes(cfg.OverlayPrefix()))) > 0
 		}
 		if len(cfg.Discovery.StaticPeers) > 0 {
 			result["nas_address"] = cfg.Discovery.StaticPeers[0]

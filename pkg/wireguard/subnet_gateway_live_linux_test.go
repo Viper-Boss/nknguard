@@ -3,6 +3,7 @@ package wireguard
 import (
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -20,11 +21,24 @@ func TestLiveSubnetGatewayPolicy(t *testing.T) {
 	}
 	manager := NewLinuxManager(nil, "nkgtest")
 	switch mode {
-	case "enable":
-		if err := manager.SetNASOnlyPolicy(t.Context()); err != nil {
-			t.Fatal(err)
+	case "enable", "widen":
+		if mode == "enable" {
+			if err := manager.SetNASOnlyPolicy(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := manager.SetSubnetPolicy(t.Context(), netip.MustParsePrefix("10.88.0.0/16"), []string{"192.168.177.2/32"}, []SubnetGrant{{DeviceID: "lab", IP: "10.88.1.2", Key: os.Getenv("NKG_TEST_CLIENT_KEY")}}); err != nil {
+		manager.isolated = true
+		lan, host := "192.168.177.0/24", "192.168.177.2/32"
+		mine := []string{host}
+		if mode == "widen" {
+			mine = []string{lan}
+		}
+		// Another device holds the whole network throughout.
+		grants := []SubnetGrant{
+			{DeviceID: "lab", IP: "10.88.1.2", Key: os.Getenv("NKG_TEST_CLIENT_KEY"), Routes: mine},
+			{DeviceID: "other", IP: "10.88.1.3", Key: strings.Repeat("A", 43) + "=", Routes: []string{lan}},
+		}
+		if err := manager.SetSubnetPolicy(t.Context(), netip.MustParsePrefix("10.88.0.0/16"), []string{lan, host}, grants); err != nil {
 			t.Fatal(err)
 		}
 	case "count":

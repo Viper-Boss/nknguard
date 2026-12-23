@@ -166,7 +166,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "config":
 		err = cmdConfig(g, stdout)
 	case "subnets":
-		_, err = clientSubnets(g, rest, stdout)
+		var routes []string
+		routes, err = clientSubnets(g, rest, stdout)
+		for _, warning := range subnetWarnings(g, routes) {
+			fmt.Fprintln(stderr, "注意："+warning)
+		}
 	case "version":
 		nkn, dht := app.BuildFeatures()
 		fmt.Fprintf(stdout, "nknguard %s (nkn=%t dht=%t)\n", app.Version, nkn, dht)

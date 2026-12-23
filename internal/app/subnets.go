@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -41,6 +42,14 @@ type forwardingKeeper interface {
 type subnetDevice struct {
 	ID, Name, IP string
 	Selected     bool
+	Routes       []string
+}
+
+// subnetAccess is one device's choice in a request. Routes left out means all
+// shared networks, as a page loaded before an upgrade still sends it.
+type subnetAccess struct {
+	Device string    `json:"device"`
+	Routes *[]string `json:"routes"`
 }
 type subnetStatus struct {
 	Devices   []subnetDevice `json:"devices"`
@@ -132,10 +141,10 @@ func (g *subnetGateway) choices() ([]subnetDevice, map[string]wireguard.SubnetGr
 			labels[r.DeviceID] = r.Name
 		}
 	}
-	selected := map[string]bool{}
+	selected := map[string][]string{}
 	for _, p := range g.grants {
 		pins[p.DeviceID] = p
-		selected[p.DeviceID] = true
+		selected[p.DeviceID] = p.Routes
 	}
 	var list []subnetDevice
 	allowed := map[string]wireguard.SubnetGrant{}
@@ -146,7 +155,7 @@ func (g *subnetGateway) choices() ([]subnetDevice, map[string]wireguard.SubnetGr
 		} else {
 			p.IP = ""
 		}
-		list = append(list, subnetDevice{id, labels[id], p.IP, selected[id]})
+		list = append(list, subnetDevice{ID: id, Name: labels[id], IP: p.IP, Selected: len(selected[id]) > 0, Routes: selected[id]})
 	}
 	return list, allowed
 }
@@ -159,8 +168,8 @@ func (g *subnetGateway) status() subnetStatus {
 	devices, _ := g.choices()
 	return subnetStatus{Devices: devices, Supported: true, Active: g.active, Routes: g.routes, Error: g.lastError}
 }
-func (g *subnetGateway) save(ctx context.Context, routes, ids []string) error {
-	routes, err := wireguard.ValidateSubnets(routes, g.overlay)
+func (g *subnetGateway) save(ctx context.Context, routes []string, access []subnetAccess) error {
+	routes, err := wireguard.ValidateSharedSubnets(routes, g.overlay)
 	if err != nil {
 		return err
 	}
@@ -168,17 +177,30 @@ func (g *subnetGateway) save(ctx context.Context, routes, ids []string) error {
 	defer g.mu.Unlock()
 	var grants []wireguard.SubnetGrant
 	if len(routes) > 0 {
-		if len(ids) == 0 || len(ids) > 64 {
+		if len(access) == 0 || len(access) > 64 {
 			return errors.New("请明确选择允许访问的设备")
 		}
 		_, allowed := g.choices()
-		for _, id := range ids {
-			p, ok := allowed[id]
+		for _, choice := range access {
+			p, ok := allowed[choice.Device]
 			if !ok {
 				return errors.New("设备尚未建立可验证的连接或已被撤销")
 			}
+			p.Routes = slices.Clone(routes)
+			if choice.Routes != nil {
+				// Keep the order of the shared list and drop repetitions.
+				p.Routes = slices.DeleteFunc(p.Routes, func(route string) bool { return !slices.Contains(*choice.Routes, route) })
+				for _, route := range *choice.Routes {
+					if !slices.Contains(p.Routes, route) {
+						return errors.New("为设备选择的网段不在共享范围内：" + route)
+					}
+				}
+			}
+			if len(p.Routes) == 0 {
+				return errors.New("请为每台获准的设备选择网段")
+			}
 			grants = append(grants, p)
-			delete(allowed, id)
+			delete(allowed, choice.Device)
 		}
 	}
 	return g.commit(ctx, routes, grants)
@@ -230,13 +252,14 @@ func (g *subnetGateway) commit(ctx context.Context, routes []string, grants []wi
 		g.logger.Error("子网授权变更失败", "component", "subnet", "error", g.lastError)
 		return errors.New(g.lastError)
 	}
-	var before, after []string
-	for _, p := range g.grants {
-		before = append(before, p.DeviceID)
+	describe := func(grants []wireguard.SubnetGrant) []string {
+		var out []string
+		for _, p := range grants {
+			out = append(out, p.DeviceID+"="+strings.Join(p.Routes, ","))
+		}
+		return out
 	}
-	for _, p := range grants {
-		after = append(after, p.DeviceID)
-	}
+	before, after := describe(g.grants), describe(grants)
 	g.logger.Info("子网授权变更", "component", "subnet", "previous_devices", before, "devices", after, "previous_routes", g.routes, "routes", routes)
 	g.routes, g.grants, g.active, g.lastError = routes, grants, len(routes) > 0, ""
 	g.failures = 0
@@ -334,16 +357,22 @@ func (d *Daemon) registerSubnetRoutes(mux *http.ServeMux) {
 		}
 		var req struct {
 			Devices []string
-			Routes  *string `json:"routes"`
+			Grants  []subnetAccess `json:"grants"`
+			Routes  *string        `json:"routes"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil || req.Routes == nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req); err != nil || req.Routes == nil {
 			http.Error(w, "请提交需要共享的子网", http.StatusBadRequest)
 			return
+		}
+		if req.Grants == nil {
+			for _, id := range req.Devices {
+				req.Grants = append(req.Grants, subnetAccess{Device: id})
+			}
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		d.Pairing.mu.Lock()
-		err := d.subnets.save(ctx, wireguard.SubnetFields(*req.Routes), req.Devices)
+		err := d.subnets.save(ctx, wireguard.SubnetFields(*req.Routes), req.Grants)
 		d.Pairing.mu.Unlock()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)

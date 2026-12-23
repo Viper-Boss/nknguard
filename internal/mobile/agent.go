@@ -96,6 +96,7 @@ type Agent struct {
 	name          string
 	seedRPC       []string
 	localAddrs    []netip.Addr
+	localPrefixes []netip.Prefix
 	networkHandle string
 	stunServers   []string
 	pairCancel    context.CancelFunc
@@ -342,7 +343,7 @@ func (a *Agent) handle(ctx context.Context, request Request) (any, error) {
 		}
 		setCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := reporter.SetEnabled(setCtx, *args.Enabled); err != nil {
+		if err := reporter.SetEnabled(*args.Enabled); err != nil {
 			return nil, err
 		}
 		return reporter.Status(setCtx, false), nil
@@ -364,8 +365,11 @@ type networkArgs struct {
 	// underlying network (not the VPN). Go cannot enumerate interfaces on
 	// Android 11+, so the app reports them.
 	LocalAddresses []string `json:"local_addresses,omitempty"`
-	DNSServers     []string `json:"dns_servers,omitempty"`
-	STUNServers    []string `json:"stun_servers,omitempty"`
+	// LocalPrefixes are the same network's addresses with their prefix
+	// lengths, used only to point out overlapping subnet routes.
+	LocalPrefixes []string `json:"local_prefixes,omitempty"`
+	DNSServers    []string `json:"dns_servers,omitempty"`
+	STUNServers   []string `json:"stun_servers,omitempty"`
 }
 
 // InitResult tells the app who this device is and whether it is paired.
@@ -425,7 +429,7 @@ const UsageStatsFile = "usage-stats.json"
 // key is derived from the NKN seed, so it needs no secret of its own.
 func (a *Agent) startUsage(ctx context.Context, nknSeed []byte, seedRPC []string) {
 	a.usageOnce.Do(func() {
-		reporter := &usagestats.Reporter{DefaultEnabled: true, AlwaysEnabled: true, Logger: a.Logger}
+		reporter := &usagestats.Reporter{DefaultEnabled: true, Logger: a.Logger}
 		if a.StateDir != "" {
 			reporter.Path = filepath.Join(a.StateDir, UsageStatsFile)
 		}
@@ -509,7 +513,16 @@ func (a *Agent) applyNetwork(args networkArgs) bool {
 		}
 	}
 	sort.Slice(addresses, func(i, j int) bool { return addresses[i].Compare(addresses[j]) < 0 })
+	var prefixes []netip.Prefix
+	for _, text := range args.LocalPrefixes {
+		if p, err := netip.ParsePrefix(text); err == nil && p.Addr().Is4() && !OverlayCIDR.Contains(p.Addr()) {
+			prefixes = append(prefixes, p)
+		}
+	}
 	a.mu.Lock()
+	if args.LocalPrefixes != nil {
+		a.localPrefixes = prefixes
+	}
 	changed := false
 	if args.NetworkHandle != nil {
 		changed = a.networkHandle != *args.NetworkHandle

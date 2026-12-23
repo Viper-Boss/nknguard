@@ -224,4 +224,8 @@ td b { color: #d1dfec; font-weight: 500; }
 .subnet-access legend { padding: 0 6px; }
 #subnet-devices label { display: flex; flex-direction: row; gap: 12px; align-items: center; padding: 10px 0; overflow-wrap: anywhere; }
 #subnet-devices input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: #83d9c9; }
+.subnet-device + .subnet-device { border-top: 1px solid var(--line); }
+.subnet-choices { display: flex; flex-wrap: wrap; gap: 0 22px; padding: 0 0 8px 30px; font: 13px/1.6 ui-monospace, monospace; }
+.subnet-choices:empty { display: none; }
+#subnet-devices .subnet-choices label { padding: 6px 0; gap: 8px; }
 #rotate-form button { justify-self: start; }

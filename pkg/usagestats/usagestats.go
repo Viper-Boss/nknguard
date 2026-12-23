@@ -18,8 +18,9 @@
 // Privacy: the subscribing key is derived one-way from the device's NKN seed
 // (DeriveSeed), so the public subscriber list cannot be linked to the NKN
 // address the device uses for signalling. Only that public key, the topic and
-// the duration are published. NKNGuard applications enforce AlwaysEnabled;
-// optional switching remains available only to independent library callers.
+// the duration are published. Statistics are on by default and can be turned
+// off; from then on nothing more is submitted or renewed, and what is already
+// on chain expires by itself.
 package usagestats
 
 import (
@@ -93,8 +94,6 @@ type Chain interface {
 	// Subscribe subscribes the statistics key to topic for blocks and
 	// returns once the subscription is written to a block.
 	Subscribe(ctx context.Context, topic string, blocks int) error
-	// Unsubscribe removes the statistics key from topic.
-	Unsubscribe(ctx context.Context, topic string) error
 	// Count returns the number of subscribers of topic.
 	Count(ctx context.Context, topic string) (int, error)
 	// Address is the public subscriber name of the statistics key.
@@ -138,10 +137,7 @@ type Reporter struct {
 	Path string
 	// DefaultEnabled applies until the user has chosen.
 	DefaultEnabled bool
-	// AlwaysEnabled is the application policy; persisted legacy switches
-	// cannot override it. Library callers may still use optional reporting.
-	AlwaysEnabled bool
-	Logger        *slog.Logger
+	Logger         *slog.Logger
 	// Now is for tests.
 	Now func() time.Time
 
@@ -225,28 +221,22 @@ func (r *Reporter) Enabled() bool {
 }
 
 func (r *Reporter) enabledLocked() bool {
-	if r.AlwaysEnabled {
-		return true
-	}
 	if r.state.Enabled != nil {
 		return *r.state.Enabled
 	}
 	return r.DefaultEnabled
 }
 
-// SetEnabled records the user's choice. Turning statistics off removes this
-// installation from every topic (best effort; an unsubscribe that fails
-// leaves a subscription that simply expires) and stops all transactions.
-func (r *Reporter) SetEnabled(ctx context.Context, enabled bool) error {
-	if r.AlwaysEnabled && !enabled {
-		return errors.New("匿名使用人数统计自动启用，不提供关闭开关")
-	}
+// SetEnabled records the user's choice. Turning statistics off stops all
+// transactions; it does not submit one to unsubscribe, the subscriptions
+// simply expire. The check-in times are kept, so switching off and on again
+// does not exceed one submission per window and day.
+func (r *Reporter) SetEnabled(enabled bool) error {
 	r.init()
 	r.mu.Lock()
 	r.refresh()
 	r.state.Enabled = &enabled
 	if !enabled {
-		r.state.Renewed = map[string]time.Time{}
 		r.lastErr = ""
 	}
 	err := r.save()
@@ -258,14 +248,6 @@ func (r *Reporter) SetEnabled(ctx context.Context, enabled bool) error {
 		select {
 		case r.wake <- struct{}{}:
 		default:
-		}
-		return nil
-	}
-	if r.Chain != nil {
-		for _, window := range Windows {
-			if err := r.Chain.Unsubscribe(ctx, window.Topic); err != nil {
-				r.Logger.Info("usage statistics: unsubscribe failed; the subscription will expire", "component", "usage", "topic", window.Topic, "error", err)
-			}
 		}
 	}
 	return nil
@@ -324,18 +306,16 @@ func (r *Reporter) checkIn(ctx context.Context) bool {
 		}
 		r.mu.Lock()
 		r.refresh()
-		if r.enabledLocked() {
-			r.state.Renewed[window.Topic] = r.Now()
-			if err := r.save(); err != nil {
-				r.Logger.Warn("usage statistics: cannot save state", "component", "usage", "error", err)
-			}
+		r.state.Renewed[window.Topic] = r.Now()
+		if err := r.save(); err != nil {
+			r.Logger.Warn("usage statistics: cannot save state", "component", "usage", "error", err)
 		}
 		r.mu.Unlock()
 		r.Logger.Info("usage statistics: checked in", "component", "usage", "topic", window.Topic)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(failures) > 0 {
+	if len(failures) > 0 && r.enabledLocked() {
 		r.lastErr = strings.Join(failures, "; ")
 		r.Logger.Info("usage statistics: check-in failed; will retry", "component", "usage", "error", r.lastErr)
 		return false

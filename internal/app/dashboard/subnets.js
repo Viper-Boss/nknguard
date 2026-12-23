@@ -8,23 +8,67 @@
   const disable = document.getElementById('subnet-disable');
   let busy = false;
 
-  function show(state) {
+  let devices = [];
+  const access = new Map(); // device ID -> chosen networks
+
+  // The networks as typed; the server has the final say on their validity.
+  const typedRoutes = () => [...new Set(field.value.split(/[\s,，]+/).filter(value => /^\d+(\.\d+){3}\/\d+$/.test(value)))];
+
+  function checkbox(label, checked, disabled) {
+    const row = document.createElement('label');
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.checked = checked;
+    check.disabled = disabled;
+    const text = document.createElement('span');
+    text.textContent = label;
+    row.append(check, text);
+    return {row, check};
+  }
+
+  function renderDevices() {
     const list = document.getElementById('subnet-devices');
+    const routes = typedRoutes();
     list.replaceChildren();
-    for (const device of state.devices || []) {
-      const row = document.createElement('label');
-      const check = document.createElement('input');
-      check.type = 'checkbox';
-      check.value = device.ID;
-      check.checked = device.Selected;
-      check.disabled = !device.IP;
-      const label = document.createElement('span');
-      label.textContent = [device.Name, device.ID, device.IP || '等待设备连接'].filter(Boolean).join(' · ');
-      row.append(check, label);
-      list.append(row);
+    for (const device of devices) {
+      const chosen = access.get(device.ID);
+      const count = routes.filter(route => chosen.has(route)).length;
+      const card = document.createElement('div');
+      card.className = 'subnet-device';
+      const name = [device.Name, device.ID, device.IP || '等待设备连接'].filter(Boolean).join(' · ');
+      const all = checkbox(name, count > 0 && count === routes.length, !device.IP || !routes.length);
+      all.check.indeterminate = count > 0 && count < routes.length;
+      all.check.addEventListener('change', () => {
+        for (const route of routes) all.check.checked ? chosen.add(route) : chosen.delete(route);
+        renderDevices();
+      });
+      card.append(all.row);
+      const choices = document.createElement('div');
+      choices.className = 'subnet-choices';
+      for (const route of routes) {
+        const one = checkbox(route, chosen.has(route), !device.IP);
+        one.check.setAttribute('aria-label', `${device.Name || device.ID} 可访问 ${route}`);
+        one.check.addEventListener('change', () => {
+          one.check.checked ? chosen.add(route) : chosen.delete(route);
+          const now = routes.filter(value => chosen.has(value)).length;
+          all.check.checked = now === routes.length;
+          all.check.indeterminate = now > 0 && now < routes.length;
+        });
+        choices.append(one.row);
+      }
+      card.append(choices);
+      list.append(card);
     }
-    if (!list.childElementCount) list.textContent = '暂无可授权设备，请先完成配对并连接一次。';
+    if (!devices.length) list.textContent = '暂无可授权设备，请先完成配对并连接一次。';
+  }
+  field.addEventListener('input', renderDevices);
+
+  function show(state) {
+    devices = state.devices || [];
+    access.clear();
+    for (const device of devices) access.set(device.ID, new Set(device.Routes || []));
     field.value = (state.routes || []).join('\n');
+    renderDevices();
     field.disabled = save.disabled = !state.supported;
     disable.disabled = !state.supported || !(state.active || field.value);
     const pending = !state.active && state.error && (state.routes || []).length > 0;
@@ -42,6 +86,13 @@
     } catch (error) { result.textContent = error.message; }
   });
 
+  function grants() {
+    const routes = typedRoutes();
+    return devices.filter(device => device.IP)
+      .map(device => ({device: device.ID, routes: routes.filter(route => access.get(device.ID).has(route))}))
+      .filter(grant => grant.routes.length);
+  }
+
   async function apply(routes) {
     if (busy) return;
     busy = true;
@@ -50,12 +101,12 @@
     try {
       const response = await dashboardFetch('/api/subnets', {
         method: 'POST', headers: {'Content-Type': 'application/json', 'X-NKNGuard-UI': '1'},
-        body: JSON.stringify({routes, devices: Array.from(form.querySelectorAll('input:checked:not(:disabled)'), input => input.value)})
+        body: JSON.stringify({routes, grants: routes ? grants() : []})
       });
       if (!response.ok) throw new Error((await response.text()).trim());
       const state = await response.json();
       show(state);
-      result.textContent = state.active ? '已保存。客户端添加相同的网段后即可访问。' : '已关闭子网转发。';
+      result.textContent = state.active ? '已保存。客户端添加自己获准的网段后即可访问。' : '已关闭子网转发。';
     } catch (error) {
       result.textContent = error.message;
       save.disabled = disable.disabled = false;

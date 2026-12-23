@@ -72,11 +72,6 @@ func (c *nknChain) Subscribe(ctx context.Context, topic string, blocks int) erro
 	return errors.New("submitted but not written to a block within 5 minutes")
 }
 
-func (c *nknChain) Unsubscribe(ctx context.Context, topic string) error {
-	_, err := c.wallet.UnsubscribeContext(ctx, "", topic, nil)
-	return err
-}
-
 func (c *nknChain) Count(ctx context.Context, topic string) (int, error) {
 	return c.wallet.GetSubscribersCountContext(ctx, topic, nil)
 }

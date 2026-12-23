@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -144,7 +145,7 @@ func (m *LinuxManager) SetSubnetPolicy(ctx context.Context, overlay netip.Prefix
 	if !m.isolated || !interfaceToken.MatchString(m.ifaceName) || !overlay.IsValid() {
 		return errors.New("子网路由要求启用 NAS 转发隔离")
 	}
-	routes, err := ValidateSubnets(input, overlay)
+	routes, err := ValidateSharedSubnets(input, overlay)
 	if err != nil {
 		return err
 	}
@@ -156,6 +157,9 @@ func (m *LinuxManager) SetSubnetPolicy(ctx context.Context, overlay netip.Prefix
 	}
 	var devices []string
 	if len(routes) > 0 {
+		if err := checkGrantRoutes(grants, routes); err != nil {
+			return err
+		}
 		if err := m.verifySubnetGrants(ctx, overlay, grants); err != nil {
 			return err
 		}
@@ -224,6 +228,9 @@ func (m *LinuxManager) replaceSubnetPolicy(ctx context.Context, grants []SubnetG
 			for _, grant := range grants {
 				overlay := grant.IP + "/32"
 				for i, route := range routes {
+					if !slices.Contains(grant.Routes, route) {
+						continue
+					}
 					fmt.Fprintf(&conf, "-A %s -i %s -o %s -s %s -d %s -m conntrack --ctstate NEW,ESTABLISHED,RELATED --ctdir ORIGINAL -j ACCEPT\n", filter, m.ifaceName, devices[i], overlay, route)
 					fmt.Fprintf(&conf, "-A %s -i %s -o %s -s %s -d %s -m conntrack --ctstate ESTABLISHED,RELATED --ctdir REPLY -j ACCEPT\n", filter, devices[i], m.ifaceName, route, overlay)
 				}
@@ -257,6 +264,9 @@ func (m *LinuxManager) replaceSubnetPolicy(ctx context.Context, grants []SubnetG
 			for _, grant := range grants {
 				overlay := grant.IP + "/32"
 				for i, route := range routes {
+					if !slices.Contains(grant.Routes, route) {
+						continue
+					}
 					fmt.Fprintf(&conf, "-A %s -o %s -s %s -d %s -j MASQUERADE\n", nat, devices[i], overlay, route)
 				}
 			}
