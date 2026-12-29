@@ -20,6 +20,9 @@ type connectionWindow struct {
 	online     bool
 	recovering bool
 	previousID string
+	// All timing samples are local. started is the sender's replay timestamp.
+	observedAt, confirmedAt, endedAt time.Time
+	timedOut                         bool
 }
 
 func (c *Controller) ownerConnectionActive(id string, now time.Time) bool {
@@ -50,7 +53,12 @@ func (c *Controller) acceptConnectionRequest(id string, info protocol.PeerInfo, 
 		return false
 	}
 	passive := ok && old.online && old.id == "" && old.started == 0
-	c.connections[id] = connectionWindow{id: info.ConnectionID, until: until, started: timestamp, previousID: old.id, online: passive}
+	w := connectionWindow{id: info.ConnectionID, until: until, started: timestamp, previousID: old.id, online: passive, observedAt: now}
+	if passive {
+		// A handshake preceded this request, so its latency is unknown.
+		w.observedAt = time.Time{}
+	}
+	c.connections[id] = w
 	c.mu.Unlock()
 	if ok && !old.closed && !passive {
 		c.closeConnectionPaths(id, "正在建立新会话")
@@ -64,6 +72,12 @@ func (c *Controller) stopOwnerConnection(id, sessionID, reason string) {
 	if !ok || sessionID != w.id {
 		c.mu.Unlock()
 		return
+	}
+	if !w.closed {
+		w.endedAt = time.Now()
+		if !w.online && !w.until.IsZero() && !w.endedAt.Before(w.until) {
+			w.endedAt, w.timedOut = w.until, true
+		}
 	}
 	w.closed = true
 	w.online = false
@@ -100,34 +114,58 @@ func (c *Controller) closeConnectionPaths(id, reason string) {
 
 // ConnectionStatus is computed locally; ticking the UI sends no messages.
 func (c *Controller) ConnectionStatus(id string) (string, int64) {
+	o := c.ConnectionObservation(id, time.Now())
+	return o.Phase, o.Remaining
+}
+
+// ConnectionObservation is a point-in-time view of a local connection lease.
+// A zero timestamp means no sample was observed, e.g. a passive cached path.
+type ConnectionObservation struct {
+	Phase                            string
+	Remaining                        int64
+	ObservedAt, ConfirmedAt, EndedAt time.Time
+	TimedOut                         bool
+}
+
+func clientWindow(id string, until time.Time) connectionWindow {
+	w := connectionWindow{id: id, until: until}
+	if !until.IsZero() {
+		w.observedAt = until.Add(-connectionRecoveryWindow)
+	}
+	return w
+}
+
+// ConnectionObservation does not open a lease, send messages or alter deadlines.
+func (c *Controller) ConnectionObservation(id string, now time.Time) ConnectionObservation {
 	c.mu.RLock()
 	w, ok := c.connections[id]
 	until := c.clientConnectUntil
 	c.mu.RUnlock()
 	if !ok && c.Config.ClientDevice && !until.IsZero() {
-		w = connectionWindow{until: until}
+		w = clientWindow("", until)
 		ok = true
-		if time.Now().After(until) {
-			w.closed = true
-		}
 	}
 	if !ok {
-		return "idle", 0
+		return ConnectionObservation{Phase: "idle"}
 	}
-	if w.closed {
-		return "disconnected", 0
+	o := ConnectionObservation{ObservedAt: w.observedAt, ConfirmedAt: w.confirmedAt, EndedAt: w.endedAt, TimedOut: w.timedOut}
+	switch {
+	case w.closed:
+		o.Phase = "disconnected"
+	case w.online:
+		o.Phase = "connected"
+	case !w.until.IsZero() && !now.Before(w.until):
+		o.Phase, o.EndedAt, o.TimedOut = "disconnected", w.until, true
+	default:
+		o.Phase = "connecting"
+		if w.recovering {
+			o.Phase = "reconnecting"
+		}
+		if w.until.After(now) {
+			o.Remaining = int64((w.until.Sub(now) + time.Second - 1) / time.Second)
+		}
 	}
-	if w.online {
-		return "connected", 0
-	}
-	remaining := int64(time.Until(w.until).Seconds()) + 1
-	if remaining < 0 {
-		remaining = 0
-	}
-	if w.recovering {
-		return "reconnecting", remaining
-	}
-	return "connecting", remaining
+	return o
 }
 
 // updateConnection observes the authenticated data path, not NKN presence.
@@ -138,7 +176,7 @@ func (c *Controller) updateConnection(id string, healthy bool, now time.Time) bo
 	c.mu.Lock()
 	w, ok := c.connections[id]
 	if !ok && c.Config.ClientDevice {
-		w = connectionWindow{id: c.clientConnectionID, until: c.clientConnectUntil}
+		w = clientWindow(c.clientConnectionID, c.clientConnectUntil)
 		ok = !w.until.IsZero()
 	}
 	if !ok {
@@ -154,6 +192,9 @@ func (c *Controller) updateConnection(id string, healthy bool, now time.Time) bo
 		return false
 	}
 	if healthy {
+		if w.confirmedAt.IsZero() && !w.observedAt.IsZero() && !now.Before(w.observedAt) {
+			w.confirmedAt = now
+		}
 		w.online = true
 		w.recovering = false
 	} else if w.online {
@@ -164,6 +205,7 @@ func (c *Controller) updateConnection(id string, healthy bool, now time.Time) bo
 	expired := !w.online && !now.Before(w.until)
 	if expired {
 		w.closed = true
+		w.endedAt, w.timedOut = w.until, true
 	}
 	c.connections[id] = w
 	c.mu.Unlock()
@@ -181,6 +223,8 @@ func (c *Controller) clientConnectLoop(ctx context.Context) {
 	id := hex.EncodeToString(random[:])
 	c.mu.Lock()
 	c.clientConnectionID = id
+	c.subnetOffer = nil
+	c.clientInfoReceived = false
 	c.clientConnectUntil = time.Now().Add(connectionRecoveryWindow)
 	c.mu.Unlock()
 	if !signalingReady(ctx, c.Signaling) {
@@ -219,7 +263,7 @@ func (c *Controller) clientConnectionRequest(ctx context.Context) {
 		c.mu.Lock()
 		w, ok := c.connections[r.DeviceID]
 		if !ok {
-			w = connectionWindow{id: sessionID, until: until}
+			w = clientWindow(sessionID, until)
 			c.connections[r.DeviceID] = w
 		}
 		if w.id == "" {
@@ -231,6 +275,8 @@ func (c *Controller) clientConnectionRequest(ctx context.Context) {
 			if _, err := rand.Read(random[:]); err == nil {
 				sessionID = hex.EncodeToString(random[:])
 				c.clientConnectionID = sessionID
+				c.subnetOffer = nil
+				c.clientInfoReceived = false
 				w.id = sessionID
 				c.connections[r.DeviceID] = w
 			}
@@ -254,8 +300,11 @@ func (c *Controller) clientConnectionRequest(ctx context.Context) {
 		return
 	}
 	info := protocol.PeerInfo{Record: raw, WantReply: true, ConnectionID: sessionID, ConnectUntil: until.Unix()}
+	requestRoutes := c.RequestSubnetRoutes && c.Config.ClientDevice && c.Config.RequireApproval &&
+		c.CredentialOwner != "" && c.CredentialAddress != ""
 	if len(records) > 0 {
 		for _, r := range records {
+			info.WantSubnetRoutes = requestRoutes && r.DeviceID == c.CredentialOwner && r.NKNAddress == c.CredentialAddress
 			c.Signaling.SetPeerAddress(r.DeviceID, r.NKNAddress)
 			_ = c.send(ctx, r.DeviceID, protocol.TypePeerInfo, info)
 		}
@@ -269,7 +318,12 @@ func (c *Controller) clientConnectionRequest(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		envelope, err := protocol.Seal(c.Device, c.Config.NetworkID, "", protocol.TypePeerInfo, info)
+		target := ""
+		if requestRoutes {
+			target = c.CredentialOwner
+			info.WantSubnetRoutes = true
+		}
+		envelope, err := protocol.Seal(c.Device, c.Config.NetworkID, target, protocol.TypePeerInfo, info)
 		if err != nil {
 			return
 		}

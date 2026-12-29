@@ -75,7 +75,7 @@ func TestDashboardWebLoginAndLogout(t *testing.T) {
 			t.Fatalf("public login asset %s: %d", path, w.Code)
 		}
 	}
-	for _, path := range []string{"/api/status", "/api/logs", "/api/updates"} {
+	for _, path := range []string{"/api/status", "/api/logs", "/api/updates", "/api/diagnostics"} {
 		w := loginTestRequest(handler, "GET", path, "", nil, "")
 		if w.Code != 401 || w.Header().Get("WWW-Authenticate") != "" {
 			t.Fatalf("unprotected API %s: %d", path, w.Code)

@@ -44,6 +44,15 @@ func (d *Daemon) registerUpdates(mux *http.ServeMux, contexts ...context.Context
 		prefetch.restore()
 		go prefetch.run(serviceCtx)
 	}
+	mux.HandleFunc("POST /api/updates/confirm", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if kind != "fnos" || !installing {
+			http.Error(w, "当前没有待确认的飞牛更新", 409)
+			return
+		}
+		handleFnosDecision(w, r, d.Config.Paths.StateDir)
+	})
 	mux.HandleFunc("POST /api/updates/preferences", func(w http.ResponseWriter, r *http.Request) {
 		if !dashboardActionAllowed(r) {
 			http.Error(w, "same-origin action required", 403)
@@ -113,7 +122,7 @@ func (d *Daemon) registerUpdates(mux *http.ServeMux, contexts ...context.Context
 		prefetch.readyDir = ""
 		prefetch.download = updateDownload{State: "installing", Version: next, Message: "更新已开始，服务将短暂重启…"}
 		mu.Unlock()
-		writeJSON(w, map[string]any{"ok": true, "version": next, "message": "更新已开始，请稍后刷新；配置和配对会保留。"})
+		writeJSON(w, map[string]any{"ok": true, "version": next, "message": "正在核对更新包，请留意安装确认提示。配置和配对会保留。"})
 	})
 	mux.HandleFunc("GET /api/updates", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -130,13 +139,15 @@ func (d *Daemon) registerUpdates(mux *http.ServeMux, contexts ...context.Context
 		if state != nil && installing {
 			stamp, _ := state["time"].(string)
 			finished, _ := time.Parse(time.RFC3339Nano, stamp)
-			if finished.After(installStarted) && (state["state"] == "failed" || state["state"] == "complete") {
+			if finished.After(installStarted) && (state["state"] == "failed" || state["state"] == "complete" || state["state"] == "cancelled") {
 				installing = false
 				if prefetch.download.State == "installing" {
 					prefetch.download.State = "complete"
 					prefetch.download.Version = ""
 					if state["state"] == "failed" {
 						prefetch.download.State = "failed"
+					} else if state["state"] == "cancelled" {
+						prefetch.download.State = "idle"
 					}
 					prefetch.download.Message, _ = state["message"].(string)
 					if state["state"] == "complete" {
@@ -253,11 +264,11 @@ func (d *Daemon) registerUpdates(mux *http.ServeMux, contexts ...context.Context
 			return
 		}
 		launched = true
-		writeJSON(w, map[string]any{"ok": true, "version": next, "message": "更新已开始，请稍后刷新；配置和配对会保留。"})
+		writeJSON(w, map[string]any{"ok": true, "version": next, "message": "正在核对更新包，请留意安装确认提示。配置和配对会保留。"})
 	})
 }
 
 func activeUpdateJob(state string, stamp time.Time) bool {
 	age := time.Since(stamp)
-	return (state == "installing" || state == "verifying") && age >= 0 && age < 15*time.Minute
+	return (state == "installing" || state == "verifying" || state == "confirming") && age >= 0 && age < 15*time.Minute
 }

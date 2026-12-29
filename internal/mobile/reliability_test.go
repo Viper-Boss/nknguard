@@ -43,8 +43,8 @@ func TestNetworkJSONFeedsLANHostCandidatesWithoutNetlink(t *testing.T) {
 		Text string `json:"text"`
 	}
 	p.must("diagnostics", nil, &report)
-	if !strings.Contains(report.Text, "underlying_address: 192.168.120.196") {
-		t.Fatal("network report missing from diagnostics")
+	if !strings.Contains(report.Text, "underlying: ipv4=1 ipv6=0") || strings.Contains(report.Text, "192.168.120.196") {
+		t.Fatal("diagnostics must show physical address counts only")
 	}
 }
 
@@ -185,13 +185,17 @@ func TestSessionProbesCachedPeerWhileNKNIsBlocked(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if status.Endpoint != endpoint || status.NKNConnected || status.Phase == PhaseDirect {
+	if status.Endpoint != endpoint || status.NKNConnected || status.Phase == PhaseDirect || status.ConnectionStep != "nkn" || status.FirstHandshakeMS != nil {
 		t.Fatalf("cached probe/NKN state: %+v", status)
 	}
 	p.must("disconnect", nil, nil)
 	p.must("status", nil, &status)
 	if status.Connected {
 		t.Fatal("blocked NKN left a VPN session after disconnect")
+	}
+	events := status.ConnectionEvents
+	if status.ConnectionStep != "idle" || len(events) < 2 || events[len(events)-1].Step != "stopped" {
+		t.Fatalf("stopped connection not visible: %+v", events)
 	}
 }
 

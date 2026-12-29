@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ const fnosCenterSocket = "/var/run/com.trim.app.center.sock"
 type fnosUpgradeClient struct {
 	http      *http.Client
 	interval  time.Duration
+	confirm   func(context.Context, string, string) error
 	installed func() (string, error)
 	running   func(context.Context) (string, error)
 }
@@ -134,12 +136,62 @@ func (c *fnosUpgradeClient) pause(ctx context.Context) error {
 func sameUpdateVersion(a, b string) bool {
 	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v")
 }
-func (c *fnosUpgradeClient) upgrade(ctx context.Context, path, target string, record func(string)) error {
-	// A validation-only request confirms the native upgrade route exists.
-	var validation *fnosRPCError
-	if err := c.call(ctx, "update/info", map[string]any{}, nil); !errors.As(err, &validation) || validation.code != 10030 {
-		return fmt.Errorf("本机升级接口不可用，请从飞牛应用中心手动升级（%v）", err)
+
+// 10900 is a terminal package verification error, even if the task ID
+// disappears on the next poll. Repeating the request cannot authorize it.
+var errConfirmationExpired = errors.New("飞牛要求重新核对安装包指纹（10900），请重新选择更新包并确认，未自动重试")
+
+func confirmationExpired(err error) bool {
+	var rpc *fnosRPCError
+	return errors.As(err, &rpc) && rpc.code == 10900
+}
+
+type fnosPackageVerification struct {
+	Status               string `json:"status"`
+	Reason               string `json:"reason"`
+	Fingerprint          string `json:"fingerprint"`
+	RequiresConfirmation bool   `json:"requiresConfirmation"`
+}
+type fnosUpdateInfo struct {
+	Wizard struct {
+		Volume   int  `json:"installedVolumeID"`
+		Required bool `json:"hasWizard"`
+	} `json:"wizardInfo"`
+	Verification fnosPackageVerification `json:"-"`
+}
+
+func (c *fnosUpgradeClient) inspect(ctx context.Context, args map[string]any) (fnosUpdateInfo, error) {
+	var result struct {
+		fnosUpdateInfo
+		VerificationJSON json.RawMessage `json:"packageVerification"`
 	}
+	if err := c.call(ctx, "update/info", args, &result); err != nil {
+		return fnosUpdateInfo{}, err
+	}
+	info := result.fnosUpdateInfo
+	if info.Wizard.Volume <= 0 || info.Wizard.Required {
+		return info, errors.New("升级需要向导或无法确认原存储卷，请从飞牛应用中心手动升级")
+	}
+	// Older fnOS releases omit this field entirely. A present but malformed
+	// verification record is not equivalent to the legacy protocol.
+	if result.VerificationJSON == nil {
+		return info, nil
+	}
+	v := &info.Verification
+	if json.Unmarshal(result.VerificationJSON, v) != nil {
+		return info, errors.New("无法解析飞牛安装包校验结果")
+	}
+	if v.Status == "verified" && !v.RequiresConfirmation {
+		return info, nil
+	}
+	fp, err := hex.DecodeString(v.Fingerprint)
+	if v.Status != "unsigned" || v.Reason != "signature_missing" || !v.RequiresConfirmation || err != nil || len(fp) != 32 {
+		return info, errors.New("飞牛安装包签名或指纹校验异常，已停止升级，请在应用中心检查")
+	}
+	return info, nil
+}
+
+func (c *fnosUpgradeClient) upgrade(ctx context.Context, path, target string, record func(string)) error {
 	var submitted struct {
 		ID string `json:"downloadTaskId"`
 	}
@@ -190,24 +242,38 @@ func (c *fnosUpgradeClient) upgrade(ctx context.Context, path, target string, re
 		return errors.New("暂存更新包的应用、版本、类型或安装状态不匹配，已停止")
 	}
 	args := map[string]any{"appName": "nknguard", "updateVersion": strings.TrimPrefix(target, "v"), "packageType": staged.Kind, "language": "zh-CN"}
-	var info struct {
-		Wizard struct {
-			Volume   int  `json:"installedVolumeID"`
-			Required bool `json:"hasWizard"`
-		} `json:"wizardInfo"`
-	}
-	if err := c.call(ctx, "update/info", args, &info); err != nil {
+	info, err := c.inspect(ctx, args)
+	if err != nil {
 		return err
 	}
-	if info.Wizard.Volume <= 0 || info.Wizard.Required {
-		return errors.New("升级需要向导或无法确认原存储卷，请从飞牛应用中心手动升级")
+	sys := map[string]any{"agreedToProtocol": true, "installVolumeID": info.Wizard.Volume, "dataVolumeId": info.Wizard.Volume, "immediateStart": true}
+	if fp := info.Verification.Fingerprint; info.Verification.RequiresConfirmation {
+		if c.confirm == nil {
+			return errors.New("飞牛要求确认此安装包的指纹，请在系统更新中确认")
+		}
+		if err = c.confirm(ctx, target, fp); err != nil {
+			return err
+		}
+		// Another manual installation can replace the staged package while the
+		// owner reads the prompt. Never approve a refreshed fingerprint.
+		latest, e := c.inspect(ctx, args)
+		if e != nil {
+			return e
+		}
+		if latest != info {
+			return errors.New("飞牛安装包指纹或安装参数已变化，请重新检查并确认")
+		}
+		sys["signatureConfirmation"] = fp
 	}
-	args["systemParameters"] = map[string]any{"agreedToProtocol": true, "installVolumeID": info.Wizard.Volume, "dataVolumeId": info.Wizard.Volume, "immediateStart": true}
+	args["systemParameters"] = sys
 	args["customParameters"] = []any{}
 	var accepted struct {
 		ID string `json:"taskId"`
 	}
 	if err := c.call(ctx, "update/task", args, &accepted); err != nil {
+		if confirmationExpired(err) {
+			return errConfirmationExpired
+		}
 		return fmt.Errorf("提交升级后无法确认结果，请在飞牛应用中心查看，勿重复提交: %w", err)
 	}
 	if accepted.ID == "" {
@@ -222,6 +288,9 @@ func (c *fnosUpgradeClient) upgrade(ctx context.Context, path, target string, re
 			Output  string `json:"outputText"`
 		}
 		if err := c.call(ctx, "common/status", map[string]string{"taskId": accepted.ID}, &task); err != nil {
+			if confirmationExpired(err) {
+				return errConfirmationExpired
+			}
 			if outage.IsZero() {
 				outage = time.Now()
 			}

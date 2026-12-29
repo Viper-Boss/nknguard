@@ -83,6 +83,16 @@ type PeerInfo struct {
 	WantReply    bool   `json:"want_reply,omitempty"`
 	ConnectionID string `json:"connection_id,omitempty"`
 	ConnectUntil int64  `json:"connect_until,omitempty"`
+	// Optional, addressed PEER_INFO exchange only. The offer is a suggestion
+	// for local review, never an instruction to install routes.
+	WantSubnetRoutes bool         `json:"want_subnet_routes,omitempty"`
+	SubnetOffer      *SubnetOffer `json:"subnet_offer,omitempty"`
+}
+
+// SubnetOffer distinguishes an explicitly empty grant from an older peer
+// that did not send routing information at all.
+type SubnetOffer struct {
+	Routes []string `json:"routes"`
 }
 
 // CandidateSet is the sender's current view of how it can be reached.

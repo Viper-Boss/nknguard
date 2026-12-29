@@ -68,8 +68,8 @@ func run(stateDir, fdSocket, level string) error {
 	}
 	mobile.InstallResolver()
 	logger, ring := app.NewLogger(os.Stderr, level)
-	// SDK network errors use the standard logger, not slog. Include them in
-	// the same bounded, redacted memory ring exported by diagnostics.
+	// SDK network errors use the standard logger. The bounded in-memory
+	// ring supplies only category counts to the shareable diagnostics.
 	log.SetOutput(io.MultiWriter(os.Stderr, ring))
 	log.SetPrefix("component=nkn-sdk ")
 	receiver, err := mobile.ListenFD(fdSocket)

@@ -4,33 +4,40 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.SystemClock
 import io.github.viperboss.nknguard.NkgApp
 import io.github.viperboss.nknguard.R
 import io.github.viperboss.nknguard.core.CoreException
 import io.github.viperboss.nknguard.core.NetworkInfo
 import io.github.viperboss.nknguard.ui.MainActivity
 import io.github.viperboss.nknguard.ui.Text
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.concurrent.Executors
-import java.util.concurrent.Future
-import java.util.concurrent.TimeUnit
 
 /**
- * The VPN. It exists only between the user tapping Connect and Disconnect.
+ * A bounded user-selected VPN session. Automatic starts require a saved
+ * opt-in for the exact same pairing and an existing system VPN grant.
  *
- * Routing: the interface carries only the selected NAS /32 route and no
- * DNS servers, so ordinary traffic and name resolution are untouched. The app
+ * Routing: the interface carries the selected NAS and explicit private
+ * subnets only. Local on-link networks stay local. No DNS is installed. The app
  * itself is excluded from the VPN, which keeps the core's NKN connections and
  * WireGuard's own UDP packets on the real network — the same guarantee
  * VpnService.protect() gives, but for every socket the core's libraries open.
@@ -43,10 +50,18 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
     private val app get() = application as NkgApp
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "nkg-vpn").apply { isDaemon = true } }
     @Volatile private var connected = false
+    @Volatile private var starting = false
     @Volatile private var stopping = false
     private var sessionGeneration: Long = -1
     private var sessionCore: io.github.viperboss.nknguard.core.CoreProcess? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var wakeReceiver: BroadcastReceiver? = null
+    @Volatile private var wakePending = false
+    private val wakeRetry = WakeRetry()
+    private val main = Handler(Looper.getMainLooper())
+    private var prepared: JSONObject? = null
+    private var installedRoutes: List<String> = emptyList()
+    private var sessionToken = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -74,42 +89,103 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
             }
             ACTION_DISCONNECT -> {
                 stopping = true
+                app.automatic.disable()
                 executor.execute {
                     if (disconnect()) stopSelf()
                 }
             }
-            else -> {
-                // Started without our action: the system restarted us, or
-                // always-on VPN is configured. Only connect when paired.
-                goForeground(Text.notificationConnecting)
-                executor.execute { connectOrStop() }
+            ACTION_CONNECT, ACTION_AUTO -> {
+                if (starting || connected) return START_NOT_STICKY
+                if (stopping || app.profileBusy) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                val request = requireNotNull(intent)
+                val automatic = request.action == ACTION_AUTO
+                val ticket = request.getStringExtra("ticket")
+                if (request.getStringExtra("profile") != app.nasRegistry.active().id ||
+                    (automatic && (ticket == null || ticket != app.automatic.ticket))) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                try {
+                    goForeground(if (automatic) "正在自动连接 NAS…" else Text.notificationConnecting)
+                } catch (_: RuntimeException) {
+                    app.automatic.note(AutomaticConnection.START_BLOCKED)
+                    runCatching { reportProblem(AutomaticConnection.START_BLOCKED) }
+                    if (!automatic) app.worker.execute { runCatching { app.refreshStatus() } }
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                starting = true
+                executor.execute {
+                    try { connectOrStop(if (automatic) ticket else null) }
+                    finally { starting = false }
+                }
             }
+            // A null restart or unmarked system intent is not user consent.
+            else -> if (!starting && !connected && !app.profileBusy) stopSelf(startId)
         }
         return START_NOT_STICKY
     }
 
-    private fun connectOrStop() {
+    private fun connectOrStop(ticket: String?) {
         if (stopping) return
         try {
-            connect()
+            connect(ticket)
         } catch (error: Exception) {
+            if (stopping) return // manual disconnect, revocation or NAS switch owns cleanup
             val message = error.message ?: error.toString()
             app.core.logs.add("connect failed: $message")
+            if (ticket != null && app.automatic.notice.isEmpty()) app.automatic.note(AutomaticConnection.FAILED)
             val stopped = disconnect()
             reportProblem(message)
             if (stopped) stopSelf()
         }
     }
 
-    private fun connect() {
+    private fun connect(ticket: String?) {
         if (connected) return
+        if (ticket != null && ticket != app.automatic.ticket) throw CoreException("自动连接已关闭")
         app.ensureCore()
+        if (ticket != null && !app.automatic.valid(ticket)) {
+            if (app.automatic.ticket == ticket) app.automatic.disable()
+            throw CoreException("NAS 配对已变化，请手动连接")
+        }
         sessionCore = app.core
         sessionGeneration = app.core.generation
         // The core may have been started on a previous Wi-Fi/mobile network
         // while the VPN was disconnected. Refresh before candidate gathering.
         app.core.call("network", NetworkInfo.describe(this))
-        val prepared = app.core.call("prepare")
+        val plan = app.core.call("prepare")
+        if (ticket != null) {
+            if (plan.optString("nas_id") != app.nasRegistry.active().nasId) {
+                if (app.automatic.ticket == ticket) app.automatic.disable()
+                throw CoreException("NAS 配对已变化，请手动连接")
+            }
+            app.automatic.obstacle()?.let {
+                app.automatic.note(it)
+                throw CoreException(it)
+            }
+            if (ticket != app.automatic.ticket) throw CoreException("自动连接已关闭")
+        }
+        installTunnel(plan, plan.routes(), replace = false)
+        prepared = plan
+        if (!app.refreshStatus().optBoolean("connected")) throw CoreException("VPN 未能启动，请检查配对和网络")
+        connected = true
+        watchNetwork()
+    }
+
+    private fun JSONObject.routes(): List<String> {
+        val routes = getJSONArray("tunnel_subnets")
+        return List(routes.length()) { routes.getString(it) }
+    }
+
+    private fun installTunnel(prepared: JSONObject, routes: List<String>, replace: Boolean) {
+        val core = sessionCore ?: throw CoreException("VPN 会话已关闭")
+        if (app.core !== core || core.generation != sessionGeneration || stopping) {
+            throw CoreException("VPN 会话已切换")
+        }
         val overlay = prepared.getString("route_cidr")
         val (routeAddress, routeBits) = overlay.split("/").let { it[0] to it[1].toInt() }
         val builder = Builder()
@@ -119,11 +195,9 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
             .setMtu(prepared.getInt("mtu"))
             .addDisallowedApplication(packageName)
             .setConfigureIntent(mainIntent())
-        prepared.optJSONArray("subnet_routes")?.let { routes ->
-            for (index in 0 until routes.length()) {
-                val prefix = routes.getString(index).split("/")
-                builder.addRoute(prefix[0], prefix[1].toInt())
-            }
+        for (route in routes) {
+            val prefix = route.split("/")
+            builder.addRoute(prefix[0], prefix[1].toInt())
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Follow the underlying network's metering instead of marking
@@ -132,22 +206,16 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
         }
         val tunnel: ParcelFileDescriptor = builder.establish()
             ?: throw CoreException("系统没有授予 VPN 权限，请重新点击连接")
-        try {
+        tunnel.use {
             val token = newToken()
-            val response: Future<JSONObject> = app.worker.submit<JSONObject> {
-                app.core.call("connect", JSONObject().put("token", token), timeoutMillis = 30_000)
+            val args = JSONObject().put("token", token).put("tunnel_subnets", JSONArray(routes))
+            if (replace) args.put("session_token", sessionToken)
+            core.call(if (replace) "replace_tun" else "connect", args, if (replace) 8_000L else 30_000L) {
+                handOver(tunnel, token)
             }
-            handOver(tunnel, token)
-            response.get(35, TimeUnit.SECONDS)
-        } catch (error: java.util.concurrent.ExecutionException) {
-            throw error.cause ?: error
-        } finally {
-            // The core has its own copy now, or failed; either way ours goes.
-            tunnel.close()
+            if (!replace) sessionToken = token
+            installedRoutes = routes
         }
-        connected = true
-        watchNetwork()
-        app.refreshStatus()
     }
 
     /** Sends the TUN descriptor to the core over its private Unix socket. */
@@ -166,6 +234,7 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
     private fun disconnect(): Boolean {
         stopping = true
         unwatchNetwork()
+        val hadSession = sessionCore != null
         if (app.core === sessionCore && app.core.isRunning && app.core.generation == sessionGeneration) {
             try {
                 app.core.call("disconnect", timeoutMillis = 15_000)
@@ -182,9 +251,12 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
         connected = false
         sessionGeneration = -1
         sessionCore = null
+        sessionToken = ""
+        prepared = null
+        installedRoutes = emptyList()
         // Reinitialize a terminated fallback core without starting a VPN.
         // This restores the Connect button from authoritative saved state.
-        runCatching { app.refreshStatus() }
+        if (hadSession || app.core.isRunning) runCatching { app.refreshStatus() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -194,42 +266,122 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
         return true
     }
 
+    // onAvailable, onLost and link updates often describe the same switch.
+    // Resolve the physical network once, after the callback burst.
+    private fun changed(watcher: ConnectivityManager.NetworkCallback, wake: Boolean = false) {
+        if (stopping || networkCallback !== watcher) return
+        if (wake) wakePending = true
+        main.removeCallbacks(applyNetwork)
+        main.postDelayed(applyNetwork, 350)
+    }
+
+    private val applyNetwork = Runnable {
+        val watcher = networkCallback ?: return@Runnable
+        val wake = wakePending
+        wakePending = false
+        runCatching { executor.execute {
+            if (!connected || stopping || watcher !== networkCallback) return@execute
+            val core = sessionCore ?: return@execute
+            if (core !== app.core || core.generation != sessionGeneration) return@execute
+            val plan = prepared ?: return@execute
+            try {
+                val physical = NetworkInfo.underlying(this)
+                setUnderlyingNetworks(physical?.let { arrayOf(it) })
+                val report = NetworkInfo.describe(this, physical)
+                val update = core.call("network", report, timeoutMillis = 10_000)
+                // A gap between radios is not proof we have left the LAN.
+                if (physical == null || report.getJSONArray("local_addresses").length() == 0 ||
+                    stopping || watcher !== networkCallback || !update.has("tunnel_subnets")) return@execute
+                val next = update.routes()
+                if (installedRoutes != next) {
+                    installTunnel(plan, next, replace = true)
+                    app.refreshStatus()
+                }
+                // Doze may have suppressed the radio callbacks. A wake is a
+                // hint, never a request to reconnect an ended session or to
+                // reset its deadline. A failed hint must not tear down a VPN.
+                if (wake && !stopping && watcher === networkCallback &&
+                    app.status.optString("connection_phase") == "reconnecting") {
+                    runCatching {
+                        val live = core.call("status", timeoutMillis = 3_000)
+                        if (!stopping && watcher === networkCallback && wakeRetry.take(SystemClock.elapsedRealtime(), live)) {
+                            core.call("retry_direct", timeoutMillis = 3_000)
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                if (stopping || watcher !== networkCallback) return@execute
+                // Never advertise a working VPN after a failed handover.
+                val stopped = disconnect()
+                reportProblem("网络切换失败，请重新连接。" + (error.message ?: ""))
+                if (stopped) stopSelf()
+            }
+        } }
+    }
+
     private fun watchNetwork() {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = changed()
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) = changed()
-            override fun onLost(network: Network) = changed()
-
-            private fun changed() {
-                if (stopping) return
-                runCatching { executor.execute {
-                    if (!connected || stopping) return@execute
-                    // A queued event may describe an old network or the VPN.
-                    // Use the current physical network for both operations.
-                    val physical = NetworkInfo.underlying(this@NkgVpnService)
-                    setUnderlyingNetworks(physical?.let { arrayOf(it) })
-                    runCatching { app.core.call("network", NetworkInfo.describe(this@NkgVpnService, physical)) }
-                } }
+            private var lastAvailable: Pair<Network, Boolean>? = null
+            override fun onAvailable(network: Network) = changed(this)
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) = changed(this)
+            override fun onLost(network: Network) = changed(this)
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                if (!blocked) changed(this, wake = true)
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val available = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    (Build.VERSION.SDK_INT < 28 || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))
+                val state = network to available
+                if (state != lastAvailable) {
+                    changed(this, wake = available && lastAvailable?.second == false)
+                    lastAvailable = state
+                }
             }
         }
         // The app is outside its own VPN, so its default network is the real
         // Wi-Fi or mobile data network.
-        manager.registerDefaultNetworkCallback(callback)
         networkCallback = callback
+        manager.registerDefaultNetworkCallback(callback, main)
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED &&
+                    context.getSystemService(PowerManager::class.java)?.isDeviceIdleMode != false) return
+                changed(callback, wake = true)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        // Optional: OEMs can restrict these broadcasts. The network callback
+        // remains the primary switch trigger.
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            else registerReceiver(receiver, filter)
+            wakeReceiver = receiver
+        }
     }
 
     private fun unwatchNetwork() {
+        wakeReceiver?.let { runCatching { unregisterReceiver(it) } }
+        wakeReceiver = null
+        wakePending = false
         val callback = networkCallback ?: return
         networkCallback = null
+        main.removeCallbacks(applyNetwork)
         runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
     }
 
     override fun onRevoke() {
         // Another VPN took over or the user switched ours off in Settings.
-        executor.execute {
+        stopping = true
+        app.automatic.disable()
+        runCatching { executor.execute {
             if (disconnect()) stopSelf()
-        }
+        } }
     }
 
     override fun onDestroy() {
@@ -246,15 +398,18 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
     // ---- state from the core -------------------------------------------------
 
     override fun onStatus(status: JSONObject) {
-        if (!connected || stopping) return
+        if (!connected || stopping || status !== app.status) return
         if (!status.optBoolean("connected")) {
             // The core ended the session itself (for example after a
             // revocation); follow it.
+            app.automatic.note(AutomaticConnection.FAILED)
+            stopping = true
             executor.execute {
                 if (disconnect()) stopSelf()
             }
             return
         }
+        if (Text.isOnline(status)) app.automatic.note("")
         notify(Text.phaseTitle(status), Text.notificationDetail(status))
     }
 
@@ -269,6 +424,7 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
     override fun onCoreProblem(message: String) {
         if (!connected || stopping) return
         connected = false
+        app.automatic.note(AutomaticConnection.FAILED)
         executor.execute {
             val stopped = disconnect()
             reportProblem(message)
@@ -342,6 +498,7 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
     }
 
     companion object {
+        private const val ACTION_AUTO = "io.github.viperboss.nknguard.AUTO_CONNECT"
         private const val ACTION_SELECT = "nknguard.SELECT_NAS"
         private const val ACTION_ADD_PAIR = "nknguard.ADD_PAIR"
         private const val ACTION_REMOVE = "nknguard.REMOVE_NAS"
@@ -362,10 +519,17 @@ class NkgVpnService : VpnService(), NkgApp.Listener {
         /** VpnService.prepare must have returned null before this is called. */
         fun connect(context: Context) {
             val intent = Intent(context, NkgVpnService::class.java).setAction(ACTION_CONNECT)
+                .putExtra("profile", (context.applicationContext as NkgApp).nasRegistry.active().id)
             context.startForegroundService(intent)
         }
 
+        internal fun autoConnect(app: NkgApp, ticket: String) {
+            app.startForegroundService(Intent(app, NkgVpnService::class.java).setAction(ACTION_AUTO)
+                .putExtra("profile", app.nasRegistry.active().id).putExtra("ticket", ticket))
+        }
+
         fun disconnect(context: Context) {
+            (context.applicationContext as NkgApp).automatic.disable()
             context.startService(Intent(context, NkgVpnService::class.java).setAction(ACTION_DISCONNECT))
         }
     }

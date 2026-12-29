@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Viper-Boss/nknguard/internal/app"
 	"github.com/Viper-Boss/nknguard/internal/state"
+	"github.com/Viper-Boss/nknguard/pkg/diagnostics"
 	"github.com/Viper-Boss/nknguard/pkg/mesh"
 	"github.com/Viper-Boss/nknguard/pkg/usagestats"
 	"github.com/Viper-Boss/nknguard/pkg/wireguard"
@@ -84,30 +86,7 @@ func (w *clientWindow) snapshot() map[string]any {
 	status, err := app.NewClient(cfg.Paths.Socket).Status()
 	if err == nil {
 		w.update(func() { w.connecting = false })
-		result["connected"] = true
-		result["connecting"] = false
-		result["local_nkn_address"] = status.NKNAddress
-		result["virtual_ip"] = status.VirtualIP
-		result["wireguard_state"] = status.WireGuard.State
-		result["phase"] = "signaling"
-		if status.NKNAddress == "" {
-			result["phase"] = "cached"
-		}
-		for _, peer := range status.Peers {
-			switch peer.State {
-			case mesh.StatePunching, mesh.StateWGConnecting, mesh.StateCandidateExchange:
-				result["phase"] = "probing"
-			case mesh.StateRelayConnecting:
-				result["phase"] = "relay"
-			}
-			if peer.Path == mesh.PathDirectWG || peer.Path == mesh.PathNKNRelay {
-				result["path"] = peer.Path
-				result["nas_address"] = peer.NKNAddress
-				result["nas_ip"] = peer.VirtualIP
-				result["allowed_cidr"] = peer.VirtualIP + "/32"
-				break
-			}
-		}
+		applyDaemonStatus(result, current, status)
 	} else if !connecting {
 		if cleanupErr := app.CheckShutdown(cfg.Paths.StateDir); cleanupErr != nil {
 			result["cleanup_failed"] = true
@@ -128,6 +107,47 @@ func (w *clientWindow) snapshot() map[string]any {
 		}
 	}
 	return result
+}
+
+// connected means the local daemon can be stopped. Only a confirmed path to
+// the paired owner enables opening the NAS or copying its IP.
+func applyDaemonStatus(view map[string]any, current state.Membership, status diagnostics.Status) {
+	view["connected"], view["connecting"] = true, false
+	view["local_nkn_address"], view["virtual_ip"] = status.NKNAddress, status.VirtualIP
+	view["wireguard_state"], view["path"] = string(status.WireGuard.State), "none"
+	var owner mesh.Snapshot
+	if len(current.Members) == 1 {
+		owner.DeviceID = current.Members[0]
+	}
+	for _, p := range status.Peers {
+		if (owner.DeviceID != "" && p.DeviceID == owner.DeviceID) || (owner.DeviceID == "" && len(status.Peers) == 1 && len(current.Members) == 0) {
+			owner = p
+			break
+		}
+	}
+	conn := status.ConnectionFor(owner, true)
+	if (current.NetworkID != "" && current.NetworkID != status.NetworkID) || (current.DeviceID != "" && current.DeviceID != status.DeviceID) {
+		conn = diagnostics.Connection{Step: "error", Label: "当前连接与配对信息不符", Hint: "请断开当前隧道，确认配对信息后重新连接。"}
+	}
+	view["phase"], view["connection_label"], view["connection_hint"] = conn.Step, conn.Label, conn.Hint
+	if (conn.Step == "direct" && owner.Path == mesh.PathDirectWG) || (conn.Step == "relay" && owner.Path == mesh.PathNKNRelay) {
+		// stateText expects the built-in string type, not mesh.PathType.
+		view["path"] = string(owner.Path)
+		view["nas_address"], view["nas_ip"] = owner.NKNAddress, owner.VirtualIP
+		if owner.VirtualIP != "" {
+			view["allowed_cidr"] = owner.VirtualIP + "/32"
+		}
+	}
+	var details []string
+	if conn.FirstHandshakeMS != nil {
+		details = append(details, fmt.Sprintf("首握手 %.1f 秒", float64(*conn.FirstHandshakeMS)/1000))
+	} else if conn.ElapsedMS != nil {
+		details = append(details, fmt.Sprintf("耗时 %d 秒", *conn.ElapsedMS/1000))
+	}
+	if conn.Remaining > 0 {
+		details = append(details, fmt.Sprintf("剩余 %d 秒", conn.Remaining))
+	}
+	view["timing"] = strings.Join(details, " · ")
 }
 
 type pairProgress struct{ window *clientWindow }

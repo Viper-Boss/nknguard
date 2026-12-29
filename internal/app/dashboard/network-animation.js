@@ -39,6 +39,23 @@ function updateStates() {
   text('dht-route-count', metric(status.dht_routes));
   // Older daemons do not expose a LAN count; do not manufacture a zero.
   text('dht-lan-count', metric(status.dht_lan_peers));
+  const query = status.dht_lookup;
+  const history = query && Date.parse(query.at) > 0
+    ? '上次查询 ' + new Date(query.at).toLocaleString('zh-CN') + ' · 询问 ' + metric(query.queried)
+      + ' 个邻居，直取 ' + metric(query.direct_records) + ' 条，来自 ' + metric(query.replica_sources)
+      + ' 个共同邻居的副本 ' + metric(query.replica_records) + ' 条。'
+    : '尚未查询备用记录。';
+  text('dht-evidence', query
+    ? '已连接公共引导 ' + metric(query.connected_bootstrap) + ' · 缓存引导线索 ' + metric(query.bootstrap_hints)
+      + '。' + history + '动画仅为示意，发现记录不代表设备在线。'
+    : '动画仅为示意，邻居数量来自本机。');
+  const m = status.metrics;
+  text('relay-evidence', m && typeof m.relay_interrupts === 'number'
+    ? '本次运行 · 中继拨号失败 ' + metric(m.relay_dial_failures) + ' 次，流中断 ' + metric(m.relay_interrupts)
+      + ' 次，重建 ' + metric(m.relay_recoveries) + ' 次'
+      + (m.relay_recoveries ? '，最近重建耗时 ' + metric(m.relay_last_recovery_ms) + ' ms' : '')
+      + '。含备用流，数据连通以握手为准。'
+    : '中继统计暂不可用。');
 }
 
 window.addEventListener('nknguard-status', event => { status = event.detail; updateStates(); render(); });

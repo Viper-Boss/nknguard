@@ -27,9 +27,17 @@ type icePath struct {
 	remote netip.AddrPort
 }
 
+// CapCredentialUpdateV1 advertises the existing, address-pinned REKEY flow.
+// Older clients may support it without advertising a capability.
+const CapCredentialUpdateV1 = "credential-update-v1"
+
 func (c *Controller) capabilities() []string {
 	caps := protocol.DefaultCapabilities()
 	caps = append(caps, protocol.CapRecordRenewalV1)
+	if c.Config.ClientDevice && c.Config.RequireApproval && c.AcceptCredential != nil &&
+		c.CredentialOwner != "" && c.CredentialAddress != "" {
+		caps = append(caps, CapCredentialUpdateV1)
+	}
 	if c.ICE != nil {
 		caps = append(caps, protocol.CapICEUDPV1)
 	}

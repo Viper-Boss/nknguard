@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
@@ -8,6 +9,42 @@ import (
 	"testing"
 	"time"
 )
+
+// Measures local framing and UDP delivery only, never WAN throughput.
+func BenchmarkLocalRelay(b *testing.B) {
+	a, r := net.Pipe()
+	defer r.Close()
+	wg, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer wg.Close()
+	bridge, err := NewBridge(a, wg.LocalAddr().(*net.UDPAddr).AddrPort())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer bridge.Close()
+	go bridge.Run(b.Context())
+	frame := make([]byte, 1282)
+	binary.BigEndian.PutUint16(frame, 1280)
+	out := make([]byte, 2048)
+	b.SetBytes(1280)
+	var sequence uint64
+	for b.Loop() {
+		sequence++
+		binary.BigEndian.PutUint64(frame[2:], sequence)
+		deadline := time.Now().Add(2 * time.Second)
+		wg.SetReadDeadline(deadline)
+		r.SetWriteDeadline(deadline)
+		if _, err := r.Write(frame); err != nil {
+			b.Fatal(err)
+		}
+		n, _, err := wg.ReadFromUDPAddrPort(out)
+		if err != nil || !bytes.Equal(frame[2:], out[:n]) {
+			b.Fatal("datagram mismatch", err)
+		}
+	}
+}
 
 func TestStandbyDiscardsInboundAndOutboundUntilActivated(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

@@ -165,8 +165,22 @@ td b { color: #d1dfec; font-weight: 500; }
   .brand { padding: 0; }
   .brand strong { font-size: 14px; }
   .brand-mark svg { width: 20px; height: 20px; }
-  .sidebar nav { gap: 4px; }
-  .nav-item, .nav-item.active { font-size: 0; padding: 8px; border: 0; }
+  .sidebar nav { flex: 1; min-width: 0; overflow-x: auto; gap: 4px; }
+  .sidebar .brand { flex: none; }
+  .nav-item, .nav-item.active {
+    flex: 0 0 auto;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    white-space: nowrap;
+    font-size: 10px;
+    gap: 4px;
+    padding: 6px;
+    border: 0;
+    transition-property: color, background-color;
+  }
+  .nav-item span { justify-content: center; }
   .main { padding: 21px 15px; }
   .topbar { margin-bottom: 19px; padding-bottom: 17px; }
   .topbar h1 { font-size: 21px; }
@@ -192,11 +206,8 @@ td b { color: #d1dfec; font-weight: 500; }
   .hero-actions button { font-size: 11px; }
   .license-footer { line-height: 1.8; text-align: left; }
   .sidebar { gap: 6px; padding: 12px 10px; }
-  .nav-item, .nav-item.active { padding: 7px; }
   .nav-item svg { width: 17px; height: 17px; }
 }
-
-@media(max-width:760px){.sidebar nav{flex:1;min-width:0;overflow-x:auto}.nav-item,.nav-item.active{flex:0 0 auto;gap:0}.sidebar .brand{flex:none}}
 
 .logout-button { background: #ffffff03; border: 1px solid var(--line); color: #8a9cb4; border-radius: 9px; padding: 9px 12px; font-size: 11px; cursor: pointer; }
 .logout-button:hover { color: #9ae9db; border-color: #7ee2d13b; }
@@ -205,9 +216,40 @@ td b { color: #d1dfec; font-weight: 500; }
 .icon-sprite{position:absolute;overflow:hidden}
 .net-usage-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;color:#91a9bf;font-size:12px}.net-usage-actions .secondary-button{flex-shrink:0;padding:8px 14px}
 
-#subnet-routes {
+#subnets .section-head, .subnet-toolbar, .subnet-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.subnet-toolbar .pill { white-space: nowrap; }
+#subnet-form {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(288px, .82fr) minmax(0, 1.5fr);
+  grid-template-rows: auto auto 1fr;
+  grid-template-areas: "scope access" "actions access" ". access";
+  align-items: start;
+}
+#subnet-form .panel { min-width: 0; }
+.subnet-scope { grid-area: scope; }
+.subnet-access { grid-area: access; }
+.subnet-actions { grid-area: actions; }
+.subnet-heading span { font-size: 12px; color: var(--accent); }
+#subnet-form p, .subnet-example, .subnet-note {
+  color: #96acc4;
+  font-size: 12px;
+  line-height: 1.7;
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+}
+.subnet-example { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }
+.subnet-example code { color: #bed0e0; }
+#subnet-routes, .subnet-manual {
+  display: block;
   width: 100%;
-  min-height: 108px;
+  margin: 12px 0;
   padding: 12px 14px;
   resize: vertical;
   color: var(--text);
@@ -216,16 +258,41 @@ td b { color: #d1dfec; font-weight: 500; }
   border-radius: 10px;
   font: 14px/1.6 ui-monospace, monospace;
 }
-#subnet-routes:focus-visible { outline: 2px solid #83d9c9; outline-offset: 2px; }
-#subnet-form .button-row { display: flex; gap: 10px; flex-wrap: wrap; }
-#subnet-result { min-height: 1.4em; margin: 0; color: #a6bed6; overflow-wrap: anywhere; }
-
-.subnet-access { min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; color: #a6bed6; }
-.subnet-access legend { padding: 0 6px; }
-#subnet-devices label { display: flex; flex-direction: row; gap: 12px; align-items: center; padding: 10px 0; overflow-wrap: anywhere; }
-#subnet-devices input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: #83d9c9; }
-.subnet-device + .subnet-device { border-top: 1px solid var(--line); }
-.subnet-choices { display: flex; flex-wrap: wrap; gap: 0 22px; padding: 0 0 8px 30px; font: 13px/1.6 ui-monospace, monospace; }
-.subnet-choices:empty { display: none; }
-#subnet-devices .subnet-choices label { padding: 6px 0; gap: 8px; }
+#subnets :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#subnet-form .button-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 15px; }
+#subnet-form #subnet-result:empty { display: none; }
+#subnet-form .subnet-actions[data-pending] h3, #subnet-form [data-warning] { color: #f1c787; }
+#subnet-devices {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 14px 0 0;
+  display: grid;
+  gap: 12px;
+  color: #a6bed6;
+  font-size: 13px;
+}
+.subnet-device { min-width: 0; background: #0d182870; border: 1px solid var(--line); border-radius: 12px; padding: 15px; }
+.subnet-device-top, .subnet-choices, .subnet-live { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.subnet-device-top { justify-content: space-between; gap: 12px; }
+.subnet-device-top > div { min-width: 0; overflow-wrap: anywhere; }
+.subnet-device-top strong { font-size: 14px; font-weight: 600; color: var(--text); }
+.subnet-device-top small { display: block; font-size: 11px; color: #8ca4bd; margin-top: 5px; }
+.subnet-live { font-size: 12px; margin-top: 13px; }
+.subnet-live code { color: var(--accent); background: #7ee2d10d; padding: 4px 8px; border-radius: 6px; overflow-wrap: anywhere; }
+.subnet-note { font-size: 11px; }
+.subnet-choices { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 9px; gap: 2px 16px; }
+.subnet-choices label { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, monospace; }
+.subnet-choices input { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--accent); }
+.subnet-choices input:checked + span { color: var(--text); }
+.subnet-choices input:disabled + span { opacity: .6; }
+@media (max-width: 1050px) {
+  #subnet-form { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: "scope" "access" "actions"; }
+}
+@media (max-width: 520px) {
+  #subnet-form .panel { padding: 16px; }
+  .subnet-device { padding: 12px; }
+  .subnet-choices label { min-height: 42px; }
+  .subnet-toolbar { width: 100%; }
+}
 #rotate-form button { justify-self: start; }

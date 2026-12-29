@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -16,9 +15,9 @@ import (
 // generate, because the expensive failure here is silent.
 var secretPatterns = []*regexp.Regexp{
 	// WireGuard keys: 44 characters of base64 ending in '='.
-	regexp.MustCompile(`\b[A-Za-z0-9+/]{43}=`),
+	regexp.MustCompile(`[A-Za-z0-9+/]{43}=`),
 	// Anything that announces itself.
-	regexp.MustCompile(`(?i)\b(private[_-]?key|privatekey|join[_-]?secret|joinsecret|wallet[_-]?seed|seed|secret|password|passphrase|token|authorization)\b\s*[:=]\s*\S+`),
+	regexp.MustCompile(`(?i)\b(private[_-]?key|join[_-]?secret|wallet[_-]?seed|seed|secret|password|passphrase|token|authorization)\b["']?\s*[:=]\s*((bearer|basic)\s+)?("(\\.|[^"\\])*"|'[^']*'|\S+)`),
 	// Hex blobs long enough to be key material.
 	regexp.MustCompile(`\b[0-9a-fA-F]{64,}\b`),
 }
@@ -26,12 +25,7 @@ var secretPatterns = []*regexp.Regexp{
 // Redact replaces anything that looks like key material.
 func Redact(text string) string {
 	for _, pattern := range secretPatterns {
-		text = pattern.ReplaceAllStringFunc(text, func(match string) string {
-			if index := strings.IndexAny(match, ":="); index >= 0 {
-				return match[:index+1] + " [redacted]"
-			}
-			return "[redacted]"
-		})
+		text = pattern.ReplaceAllString(text, "[redacted]")
 	}
 	return text
 }
@@ -40,8 +34,7 @@ func Redact(text string) string {
 type BundleInput struct {
 	Status Status
 	Report Report
-	// Config is the rendered configuration file. It contains no secrets by
-	// design, and is redacted anyway.
+	// Deprecated: raw config is ignored. Kept for source compatibility.
 	Config string
 	// Logs are recent log lines, newest last.
 	Logs []string
@@ -49,9 +42,8 @@ type BundleInput struct {
 
 // WriteBundle writes a gzipped tar of the diagnostics.
 //
-// Every member is passed through Redact on the way in — not on the way out,
-// not optionally. If a future field carries something sensitive, the bundle
-// still will not.
+// Build an allowlisted summary before applying a second redaction pass. The
+// authenticated status response, rendered config and log lines stay local.
 func WriteBundle(out io.Writer, input BundleInput) error {
 	gz := gzip.NewWriter(out)
 	defer func() { _ = gz.Close() }()
@@ -59,11 +51,11 @@ func WriteBundle(out io.Writer, input BundleInput) error {
 	defer func() { _ = archive.Close() }()
 
 	now := time.Now()
-	status, err := json.MarshalIndent(input.Status, "", "  ")
+	status, err := json.MarshalIndent(summaryStatus(input.Status), "", "  ")
 	if err != nil {
 		return fmt.Errorf("diagnostics: encode status: %w", err)
 	}
-	report, err := json.MarshalIndent(input.Report, "", "  ")
+	report, err := json.MarshalIndent(summaryReport(input.Report), "", "  ")
 	if err != nil {
 		return fmt.Errorf("diagnostics: encode report: %w", err)
 	}
@@ -73,8 +65,8 @@ func WriteBundle(out io.Writer, input BundleInput) error {
 	}{
 		{"nknguard/status.json", string(status)},
 		{"nknguard/doctor.json", string(report)},
-		{"nknguard/config.yaml", input.Config},
-		{"nknguard/log.txt", strings.Join(input.Logs, "\n")},
+		{"nknguard/config.yaml", fmt.Sprintf("dht_enabled: %t\n", input.Status.DHTEnabled)},
+		{"nknguard/log.txt", summaryLogs(input.Logs)},
 	}
 	for _, member := range members {
 		body := Redact(member.body)

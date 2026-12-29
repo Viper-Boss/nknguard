@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -49,7 +50,7 @@ type nas struct {
 	virtual    netip.Addr
 }
 
-func startNAS(t *testing.T, ctx context.Context, wire *signaling.Switch, hub *relay.Hub) *nas {
+func startNAS(t *testing.T, ctx context.Context, wire *signaling.Switch, hub *relay.Hub, options ...func(*mesh.Controller)) *nas {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Paths.StateDir = t.TempDir()
@@ -93,6 +94,9 @@ func startNAS(t *testing.T, ctx context.Context, wire *signaling.Switch, hub *re
 	}
 	pairing := app.NewPairing(node, controller, transport)
 	controller.PairRequest = pairing.HandleRequest
+	for _, apply := range options {
+		apply(controller)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -271,8 +275,27 @@ func TestPairConnectRelayAndRevoke(t *testing.T) {
 	defer cancel()
 	wire := signaling.NewSwitch()
 	hub := relay.NewHub()
-	home := startNAS(t, ctx, wire, hub)
-	p := startPhone(t, ctx, wire, hub)
+	const suggested = "192.168.17.8/32"
+	home := startNAS(t, ctx, wire, hub, func(c *mesh.Controller) {
+		c.ProvideSubnetRoutes = func(id, source, address, key string) ([]string, bool) {
+			return []string{suggested}, id != "" && source == id && address != "" && key != ""
+		}
+	})
+	mobileTUN := tuntest.NewChannelTUN()
+	homeTUN := tuntest.NewChannelTUN()
+	p := startPhoneWith(t, ctx, wire, hub, func(a *Agent) {
+		first := a.OpenTUN
+		a.OpenTUN = func(ctx context.Context, token string) (tun.Device, error) {
+			switch token {
+			case "mobile-tun":
+				return mobileTUN.TUN(), nil
+			case "home-tun":
+				return homeTUN.TUN(), nil
+			default:
+				return first(ctx, token)
+			}
+		}
+	})
 
 	var initResult InitResult
 	p.must("init", map[string]any{"device_name": "Pixel"}, &initResult)
@@ -330,17 +353,61 @@ func TestPairConnectRelayAndRevoke(t *testing.T) {
 		return json.Unmarshal(raw, &status) == nil && status.Stage == PairApproved
 	})
 
+	const lan = "192.168.120.0/24"
+	const host = "172.16.10.17/32"
+	p.must("subnets", map[string]string{"routes": lan + " " + host}, nil)
+	wifi := networkArgs{LocalPrefixes: []string{"192.168.120.156/24"}}
+	p.must("network", wifi, nil)
 	var prepared Prepared
 	p.must("prepare", nil, &prepared)
+	if !slices.Equal(prepared.LocalSubnets, []string{lan}) || !slices.Equal(prepared.TunnelSubnets, []string{host}) {
+		t.Fatalf("on Wi-Fi: %+v", prepared)
+	}
 	phoneIP := netip.MustParseAddr(prepared.VirtualIP)
 	if !OverlayCIDR.Contains(phoneIP) || prepared.MTU != TunnelMTU || prepared.OverlayCIDR != "10.88.0.0/16" {
 		t.Fatalf("prepare = %+v", prepared)
 	}
-	p.must("connect", map[string]string{"token": "tun-token"}, nil)
+	p.must("connect", tunnelArgs{Token: "tun-token", TunnelSubnets: prepared.TunnelSubnets}, nil)
 	p.waitEvent("status", 20*time.Second, func(raw json.RawMessage) bool {
 		var status Status
 		return json.Unmarshal(raw, &status) == nil && status.Phase == PhaseRelay && status.HandshakeOK && status.Path == string(mesh.PathNKNRelay)
 	})
+
+	// Changing only the local route decision must preserve the active relay,
+	// peer and handshake. Use the real JSON commands and wireguard-go.
+	sameSession := p.agent.session
+	var before Status
+	p.must("status", nil, &before)
+	var away RoutePlan
+	p.must("network", networkArgs{LocalPrefixes: []string{"10.77.0.4/32"}}, &away)
+	if !slices.Equal(away.TunnelSubnets, []string{host, lan}) || len(away.LocalSubnets) != 0 {
+		t.Fatalf("away from home: %+v", away)
+	}
+	args := tunnelArgs{Token: "mobile-tun", SessionToken: "wrong", TunnelSubnets: away.TunnelSubnets}
+	if _, errText := p.call("replace_tun", args); errText == "" {
+		t.Fatal("accepted a replacement for a different VPN")
+	}
+	args.SessionToken = "tun-token"
+	var awayStatus Status
+	p.must("replace_tun", args, &awayStatus)
+	if !awayStatus.HandshakeOK || awayStatus.LastHandshake != before.LastHandshake ||
+		awayStatus.Path != before.Path || !slices.Equal(awayStatus.TunnelSubnets, away.TunnelSubnets) {
+		t.Fatalf("handover lost the authenticated session: %+v", awayStatus)
+	}
+	sendPing(t, mobileTUN, home.tun, home.virtual, phoneIP)
+	sendPing(t, home.tun, mobileTUN, phoneIP, home.virtual)
+	var back RoutePlan
+	p.must("network", wifi, &back)
+	if _, errText := p.call("replace_tun", args); errText == "" {
+		t.Fatal("accepted routes for an obsolete network")
+	}
+	var backStatus Status
+	p.must("replace_tun", tunnelArgs{Token: "home-tun", SessionToken: "tun-token", TunnelSubnets: back.TunnelSubnets}, &backStatus)
+	if !slices.Equal(backStatus.LocalSubnets, []string{lan}) || !slices.Equal(backStatus.TunnelSubnets, []string{host}) ||
+		!backStatus.HandshakeOK || p.agent.session != sameSession {
+		t.Fatalf("home again: %+v", backStatus)
+	}
+	p.tun = homeTUN
 
 	// Traffic from the phone's TUN reaches the NAS's TUN through the relay.
 	deadline = time.Now().Add(10 * time.Second)
@@ -348,7 +415,11 @@ func TestPairConnectRelayAndRevoke(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("ping from phone did not reach the NAS")
 		}
-		p.tun.Outbound <- tuntest.Ping(home.virtual, phoneIP)
+		select {
+		case p.tun.Outbound <- tuntest.Ping(home.virtual, phoneIP):
+		case <-time.After(3 * time.Second):
+			t.Fatal("replacement TUN reader did not resume")
+		}
 		select {
 		case packet := <-home.tun.Inbound:
 			delivered = len(packet) >= 20 && netip.AddrFrom4([4]byte(packet[12:16])) == phoneIP
@@ -359,6 +430,30 @@ func TestPairConnectRelayAndRevoke(t *testing.T) {
 	p.must("status", nil, &status)
 	if status.NASVirtualIP != home.virtual.String() || status.VirtualIP != phoneIP.String() || status.TxBytes == 0 || !status.Connected {
 		t.Fatalf("status = %+v", status)
+	}
+	if status.SubnetOffer == nil || !slices.Equal(status.SubnetOffer.Routes, []string{suggested}) ||
+		!slices.Equal(status.SubnetRoutes, []string{host, lan}) || status.RouteChangePending {
+		t.Fatalf("missing offer or silent route change: %+v", status)
+	}
+	review := saveOfferArgs{NASID: status.NASID, Previous: status.SubnetRoutes, Offered: []string{suggested}, Selected: []string{lan}}
+	if _, msg := p.call("save_subnet_offer", review); msg == "" {
+		t.Fatal("accepted route that was never offered")
+	}
+	review.Selected = []string{suggested}
+	p.must("save_subnet_offer", review, nil)
+	if _, msg := p.call("save_subnet_offer", review); msg == "" {
+		t.Fatal("accepted stale review")
+	}
+	var pendingStatus Status
+	p.must("status", nil, &pendingStatus)
+	if !pendingStatus.RouteChangePending || !slices.Equal(pendingStatus.SubnetRoutes, []string{suggested}) ||
+		!slices.Equal(pendingStatus.LocalSubnets, []string{lan}) || !slices.Equal(pendingStatus.TunnelSubnets, []string{host}) {
+		t.Fatalf("wrong pending or installed routes: %+v", pendingStatus)
+	}
+	var next Prepared
+	p.must("prepare", nil, &next)
+	if !slices.Equal(next.TunnelSubnets, []string{suggested}) {
+		t.Fatal("explicit choice did not survive for next session")
 	}
 
 	// The owner revokes the phone. The NAS tells it so, signed with the
@@ -538,14 +633,13 @@ func TestUsageStatistics(t *testing.T) {
 	if !status.Enabled || status.Address != "usage-key" {
 		t.Fatalf("status = %+v", status)
 	}
-	p.must("usage_set", map[string]bool{"enabled": false}, &status)
-	if status.Enabled {
-		t.Fatal("switch ignored")
+	if _, e := p.call("usage_set", map[string]bool{"enabled": false}); e == "" {
+		t.Fatal("unexpected statistics write endpoint")
 	}
 	// A second init (after pairing) does not start a second reporter.
 	p.must("init", map[string]any{}, nil)
 	p.must("usage", nil, &status)
-	if status.Enabled {
-		t.Fatal("opt-out lost after reinitialization")
+	if !status.Enabled {
+		t.Fatal("statistics disabled on restart")
 	}
 }

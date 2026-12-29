@@ -4,15 +4,63 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Viper-Boss/nknguard/internal/config"
 	"github.com/Viper-Boss/nknguard/internal/state"
+	"github.com/Viper-Boss/nknguard/pkg/mesh"
 )
+
+func TestDashboardDiagnosticsDownload(t *testing.T) {
+	cfg := config.Default()
+	cfg.Paths.StateDir = t.TempDir()
+	node, err := OpenNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{Config: cfg, Node: node, Controller: mesh.New(), WireGuard: stubWG{}, Started: time.Now(), Logs: NewLogRing(10)}
+	_, _ = d.Logs.Write([]byte("timeout 203.0.113.9 private-host\n"))
+	r := httptest.NewRequest("GET", "/api/diagnostics", nil)
+	w := httptest.NewRecorder()
+	d.diagnosticsDownload(w, r)
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-NKNGuard-Diagnostics") != "summary-v1" || !strings.Contains(w.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("wrong download headers: %d %v", w.Code, w.Header())
+	}
+	gz, err := gzip.NewReader(w.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	body, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(body, []byte("private-host")) || bytes.Contains(body, []byte("203.0.113.9")) || bytes.Contains(body, []byte(node.Device.DeviceID())) || !bytes.Contains(body, []byte("timeout=1")) {
+		t.Fatal("dashboard download did not sanitize the report")
+	}
+}
+
+type legacyBundleTransport struct{}
+
+func (legacyBundleTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("old unredacted diagnostic content"))}, nil
+}
+
+func TestLegacyBundleNeverForwarded(t *testing.T) {
+	client := &Client{http: &http.Client{Transport: legacyBundleTransport{}}}
+	var out bytes.Buffer
+	if err := client.Diagnostics(&out); !errors.Is(err, errLegacyDiagnostics) || out.Len() != 0 {
+		t.Fatalf("legacy diagnostic forwarded: %v, %d bytes", err, out.Len())
+	}
+}
 
 func TestOfflineExportDoesNotReadPrivateState(t *testing.T) {
 	cfg := config.Default()

@@ -100,7 +100,7 @@ func (u *updatePrefetch) prepare(ctx context.Context, result *releaseupdate.Resu
 	u.mu.Unlock()
 	if !checked.Available {
 		u.mu.Lock()
-		u.download = updateDownload{State: "current", Message: "当前已是最新正式发布版本。"}
+		u.download = updateDownload{State: "current", Message: "未发现可用的正式版更新。"}
 		u.mu.Unlock()
 		return
 	}

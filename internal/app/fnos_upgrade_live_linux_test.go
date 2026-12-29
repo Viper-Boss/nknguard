@@ -76,6 +76,13 @@ func TestLiveFnosSignedUpgrade(t *testing.T) {
 	defer cancel()
 	client := newFnosUpgradeClient(fnosCenterSocket, socket)
 	defer client.http.CloseIdleConnections()
+	// A live maintainer run requires an explicit, package-specific approval.
+	client.confirm = func(_ context.Context, version, fp string) error {
+		if version != next || os.Getenv("NKG_LIVE_FNOS_FINGERPRINT") != fp {
+			return fmt.Errorf("native fingerprint approval required for %s: %s", version, fp)
+		}
+		return nil
+	}
 	err = client.upgrade(ctx, payload, next, func(id string) {
 		taskID = id
 		save("installing", "飞牛升级任务已提交，等待运行版本确认")

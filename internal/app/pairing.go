@@ -90,16 +90,18 @@ type recentPairApproval struct {
 }
 
 type Pairing struct {
-	recent    map[string]recentPairApproval
-	gateway   *subnetGateway
-	refreshed map[string]time.Time
-	rotating  bool
-	mu        sync.Mutex
-	invite    PairInvite
-	pending   map[string]pendingRequest
-	node      *Node
-	mesh      *mesh.Controller
-	transport signaling.Transport
+	recent        map[string]recentPairApproval
+	gateway       *subnetGateway
+	refreshed     map[string]time.Time
+	refreshFailed map[string]bool
+	rotationWake  chan struct{}
+	rotating      bool
+	mu            sync.Mutex
+	invite        PairInvite
+	pending       map[string]pendingRequest
+	node          *Node
+	mesh          *mesh.Controller
+	transport     signaling.Transport
 }
 
 func NewPairing(node *Node, controller *mesh.Controller, transport signaling.Transport) *Pairing {
@@ -308,6 +310,7 @@ func (p *Pairing) Approve(ctx context.Context, deviceID string) error {
 	if err := p.node.State.SaveMembership(current); err != nil {
 		return err
 	}
+	p.forgetRotationMemberLocked(deviceID)
 	p.mesh.ApproveDevice(deviceID)
 	if err := p.transport.SendAddress(ctx, entry.NKNAddress, envelope); err != nil {
 		// Undo, and keep the request pending so the owner can retry.
@@ -347,6 +350,7 @@ func (p *Pairing) Revoke(ctx context.Context, deviceID string) error {
 func (p *Pairing) revokeLocked(ctx context.Context, deviceID string) error {
 	delete(p.recent, deviceID)
 	delete(p.refreshed, deviceID)
+	delete(p.refreshFailed, deviceID)
 	if !p.owner() {
 		return errors.New("pairing: only the NAS owner can revoke devices")
 	}
@@ -384,6 +388,7 @@ func (p *Pairing) revokeLocked(ctx context.Context, deviceID string) error {
 	if err := p.node.State.SaveMembership(current); err != nil {
 		return err
 	}
+	p.forgetRotationMemberLocked(deviceID)
 	if _, err := p.mesh.RevokeDevice(ctx, deviceID); err != nil {
 		return err
 	}

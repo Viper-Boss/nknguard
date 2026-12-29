@@ -210,3 +210,34 @@ These additions keep the existing envelope version and WireGuard framing.
   strings. Replicas expire after two minutes. Direct private record
   exchange remains available with peers lacking this stream. Kademlia
   provider lookups have been removed. See [discovery details](DHT-NKN.md).
+
+### 0.2.27 candidate
+
+- A client may set `want_subnet_routes` in a targeted `PEER_INFO` connection
+  request. The owner may include `subnet_offer.routes` in its signed reply
+  over encrypted NKN after checking the live connection window, approval,
+  pinned NKN address, WireGuard key, virtual IP and active forwarding policy.
+  Offers do not appear in DHT records or broadcasts. The client checks
+  the pinned owner and address, connection ID, deadline and record sequence.
+  An absent or invalid offer makes no change. An empty list signals no
+  grants. The user must confirm any change, including clearing saved routes,
+  for the next connection. The NAS still enforces access on every connection.
+- The NAS subnet editor submits the policy revision returned when it loaded
+  the form. Reload before editing again if the server reports a conflict.
+- Android retains readable `NKG1` files and the original shared Keystore key.
+  New vaults use `NKG2`, a 16-byte key ID, a one-byte IV length, the IV and
+  AES-GCM ciphertext including the 128-bit tag. The ASCII Keystore alias
+  `nknguard.secrets.v2.<profileId>.<32 hex digits>` is authenticated as AAD.
+  On a read failure retry first. A confirmed replacement archives existing
+  unreadable ciphertext before writing the new vault. An archive cannot
+  restore a lost Keystore key. Version 0.2.26 cannot read an NKG2 vault.
+- Clients with a pinned owner and a credential update handler can advertise
+  `credential-update-v1`. An absent capability means support is unknown.
+  The NAS stores optional `rotation.meta` beside the credential. It contains
+  current and, during replacement, previous generation metadata (network,
+  owner, timestamp, local proof binding and the device map). Each device
+  has a pairing address digest, capability flag and optional confirmation
+  time. Matching the credential and pairing binding is mandatory before
+  reporting confirmation. The file is local history only and never grants
+  access. The dashboard reads `GET /api/admin/rotate` and returns its
+  revision with the POST. On a conflict refresh the preview before retrying.

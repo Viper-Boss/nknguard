@@ -71,7 +71,14 @@ type Controller struct {
 	RefreshCredential                  func(context.Context, string, string, string) error
 	AcceptCredential                   func(string) error
 	CredentialOwner, CredentialAddress string
-	Logger                             *slog.Logger
+	// RecordAccepted is a non-blocking hint to recheck admitted, fresh
+	// records. It must not perform I/O or wait for the controller.
+	RecordAccepted func()
+	// Only the approving NAS can look up a pinned device's applied grants.
+	// A client has to opt in and confirm an offer outside the controller.
+	ProvideSubnetRoutes func(deviceID, source, virtualIP, wireguardKey string) ([]string, bool)
+	RequestSubnetRoutes bool
+	Logger              *slog.Logger
 	// Nudge asks WireGuard to handshake now. See UDPNudge.
 	Nudge func(ctx context.Context, virtualIP netip.Addr)
 	// OnPeerError observes a verified ERROR message from an admitted peer.
@@ -122,6 +129,7 @@ type Controller struct {
 	clientConnectionID   string
 	clientConnectUntil   time.Time
 	clientInfoReceived   bool
+	subnetOffer          *routeSuggestion
 
 	wg sync.WaitGroup
 }
@@ -191,15 +199,19 @@ func DefaultConfig() Config {
 
 // Metrics are the counters `nknguard status` reports.
 type Metrics struct {
-	PeersTotal        int `json:"peers_total"`
-	PeersDirect       int `json:"peers_direct"`
-	PeersRelay        int `json:"peers_relay"`
-	PunchSuccess      int `json:"punch_success"`
-	PunchFailure      int `json:"punch_failure"`
-	RelayFallbacks    int `json:"relay_fallback_count"`
-	PathSwitches      int `json:"path_switch_count"`
-	RecordsRejected   int `json:"records_rejected"`
-	EnvelopesRejected int `json:"envelopes_rejected"`
+	PeersTotal          int   `json:"peers_total"`
+	PeersDirect         int   `json:"peers_direct"`
+	PeersRelay          int   `json:"peers_relay"`
+	PunchSuccess        int   `json:"punch_success"`
+	PunchFailure        int   `json:"punch_failure"`
+	RelayFallbacks      int   `json:"relay_fallback_count"`
+	RelayFailures       int   `json:"relay_dial_failures"`
+	RelayInterrupts     int   `json:"relay_interrupts"`
+	RelayRecoveries     int   `json:"relay_recoveries"`
+	RelayLastRecoveryMS int64 `json:"relay_last_recovery_ms"`
+	PathSwitches        int   `json:"path_switch_count"`
+	RecordsRejected     int   `json:"records_rejected"`
+	EnvelopesRejected   int   `json:"envelopes_rejected"`
 }
 
 // New returns a controller with an empty peer table and a deny-all policy.
@@ -635,6 +647,19 @@ func (c *Controller) DiscoveryStatus() (bool, int, int) {
 		return true, peers, routes
 	}
 	return true, 0, 0
+}
+
+func (c *Controller) LookupSummary() *discovery.LookupSummary {
+	c.mu.RLock()
+	backend, ok := c.Discovery.(interface {
+		LookupSummary() discovery.LookupSummary
+	})
+	c.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	s := backend.LookupSummary()
+	return &s
 }
 
 func (c *Controller) SetDiscovery(backend discovery.Discovery) {
@@ -1305,6 +1330,7 @@ func (c *Controller) onPeerInfo(ctx context.Context, envelope protocol.Envelope)
 			c.clientInfoReceived = true
 		}
 		c.mu.Unlock()
+		c.receiveSubnetOffer(ctx, envelope, record, info)
 	}
 	if !c.Authorized(record.DeviceID) {
 		c.refuseUnapproved(ctx, record)
@@ -1324,7 +1350,8 @@ func (c *Controller) onPeerInfo(ctx context.Context, envelope protocol.Envelope)
 	if c.Config.OwnerDevice && !c.ownerConnectionActive(record.DeviceID, time.Now()) {
 		return nil
 	}
-	err = c.send(ctx, record.DeviceID, protocol.TypePeerInfo, protocol.PeerInfo{Record: raw, ConnectionID: info.ConnectionID, ConnectUntil: info.ConnectUntil})
+	reply := protocol.PeerInfo{Record: raw, ConnectionID: info.ConnectionID, ConnectUntil: info.ConnectUntil}
+	err = c.replyPeerInfo(ctx, envelope, record, info, reply)
 	if err == nil {
 		c.notePublication(record.DeviceID, own, time.Now(), false)
 	}
@@ -1437,6 +1464,9 @@ func (c *Controller) ingestRecordAt(ctx context.Context, record discovery.PeerRe
 	previous := peer.Record()
 	if !peer.SetRecord(record) {
 		return
+	}
+	if c.RecordAccepted != nil && record.ExpiresAt >= time.Now().Unix() {
+		c.RecordAccepted()
 	}
 	if verifyAt.After(time.Now().Add(-time.Second)) {
 		c.mu.Lock()

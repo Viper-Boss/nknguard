@@ -4,6 +4,9 @@ import org.json.JSONObject
 
 /** A stopped transport does not remove the previously verified pairing. */
 object StatusRecovery {
+    fun credentialsUnavailable(message: String): JSONObject = unavailable(JSONObject(), message)
+        .put("phase", "credentials_unavailable")
+
     fun unavailable(previous: JSONObject, message: String): JSONObject {
         val current = JSONObject().put("phase", "core_unavailable")
             .put("connected", false).put("nkn_connected", false)
@@ -20,5 +23,5 @@ object StatusRecovery {
 
     fun canPair(status: JSONObject): Boolean = status.has("paired") &&
         (!status.optBoolean("paired") || status.optBoolean("revoked")) &&
-        status.optString("phase") != "core_unavailable"
+        status.optString("phase") !in setOf("core_unavailable", "credentials_unavailable")
 }

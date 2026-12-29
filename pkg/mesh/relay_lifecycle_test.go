@@ -247,6 +247,36 @@ func TestNewRelayGetsItsOwnReceiveWindow(t *testing.T) {
 	}
 }
 
+func TestRelayStreamReplacementAccounting(t *testing.T) {
+	c := New()
+	c.WireGuard = newFakeWG(t, newFakeNet(), "local", netip.MustParseAddrPort("198.51.100.1:51820"))
+	p := c.peerFor("remote")
+	p.record = discovery.PeerRecord{DeviceID: "remote", WireGuardPublicKey: "remote-key"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() { cancel(); c.closeBridges(); c.wg.Wait() }()
+	for i := 0; i < 25; i++ {
+		a, b := net.Pipe()
+		if !c.attachBridge(ctx, p, a) {
+			t.Fatal("attach")
+		}
+		if m := c.Metrics(); m.RelayInterrupts != i || m.RelayRecoveries != i {
+			t.Fatalf("cycle %d: %+v", i, m)
+		}
+		if i == 24 {
+			c.closeBridge("remote")
+		}
+		b.Close()
+		deadline := time.Now().Add(time.Second)
+		for c.bridgeFor("remote") != nil && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	c.wg.Wait()
+	if c.Metrics().RelayInterrupts != 24 {
+		t.Fatal("counted intentional closure")
+	}
+}
+
 func TestDirectGraceDoesNotCloseUnprovenRelay(t *testing.T) {
 	c := New()
 	p := c.peerFor("remote")

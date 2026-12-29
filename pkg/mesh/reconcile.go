@@ -505,7 +505,11 @@ func (c *Controller) openRelay(ctx context.Context, peer *Peer, reason string) {
 	record := peer.Record()
 	stream, err := c.Relay.Open(relayCtx, relay.Peer{DeviceID: peer.DeviceID(), Address: record.NKNAddress})
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && peer.lifetime.Err() == nil {
+			peer.relayFailed(time.Now())
+			c.mu.Lock()
+			c.metrics.RelayFailures++
+			c.mu.Unlock()
 			peer.NoteError("relay: " + err.Error())
 			c.logger().Warn("relay fallback failed", "component", "relay", "peer", peer.DeviceID(), "error", err)
 		}
@@ -527,14 +531,20 @@ func (c *Controller) openRelay(ctx context.Context, peer *Peer, reason string) {
 // relayAcceptLoop is the responder's side: a peer opened a relayed stream to
 // us, and if it is a member with a known key we bridge it to WireGuard.
 func (c *Controller) relayAcceptLoop(ctx context.Context, acceptor relay.Acceptor) {
+	delay := 100 * time.Millisecond
 	for {
 		session, err := acceptor.Accept(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
+			// Some transports return immediately while reconnecting.
+			select {
+			case <-ctx.Done():
 				return
+			case <-time.After(delay):
 			}
+			delay = min(delay*2, 3*time.Second)
 			continue
 		}
+		delay = 100 * time.Millisecond
 		peer, known := c.lookupPeer(session.DeviceID)
 		if !known || !c.Authorized(session.DeviceID) || peer.Record().WireGuardPublicKey == "" || (c.Config.OwnerDevice && !c.ownerConnectionActive(session.DeviceID, time.Now())) {
 			_ = session.Conn.Close()
@@ -583,6 +593,17 @@ func (c *Controller) attachBridge(ctx context.Context, peer *Peer, stream net.Co
 	}
 	c.bridges[peer.DeviceID()] = bridge
 	c.mu.Unlock()
+	markReady := func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.bridges[peer.DeviceID()] != bridge || !bridge.Stats().Open {
+			return
+		}
+		if elapsed, recovered := peer.relayAttached(time.Now()); recovered {
+			c.metrics.RelayRecoveries++
+			c.metrics.RelayLastRecoveryMS = elapsed.Milliseconds()
+		}
+	}
 	// Start draining before endpoint updates or nudges. A blocked setup step
 	// must not leave a bound UDP socket with no reader.
 	c.spawn(func() {
@@ -593,10 +614,15 @@ func (c *Controller) attachBridge(ctx context.Context, peer *Peer, stream net.Co
 		c.mu.Lock()
 		if c.bridges[peer.DeviceID()] == bridge {
 			delete(c.bridges, peer.DeviceID())
+			if ctx.Err() == nil && peer.lifetime.Err() == nil {
+				peer.relayLost(time.Now())
+				c.metrics.RelayInterrupts++
+			}
 		}
 		c.mu.Unlock()
 	})
 	if standby {
+		markReady()
 		c.logger().Info("relay standby ready", "peer", peer.DeviceID())
 		return true
 	}
@@ -620,6 +646,7 @@ func (c *Controller) attachBridge(ctx context.Context, peer *Peer, stream net.Co
 		_ = c.RemoveRevokedKey(ctx, record.WireGuardPublicKey)
 		return false
 	}
+	markReady()
 	if c.Nudge != nil && len(record.VirtualIPs) > 0 {
 		if addr, err := netip.ParseAddr(record.VirtualIPs[0]); err == nil {
 			c.Nudge(ctx, addr)
@@ -663,6 +690,10 @@ func (c *Controller) closeBridge(deviceID string) {
 func (c *Controller) dropBridge(deviceID, reason string) {
 	c.mu.Lock()
 	bridge := c.bridges[deviceID]
+	if p := c.peers[deviceID]; p != nil && bridge != nil {
+		p.relayLost(time.Now())
+		c.metrics.RelayInterrupts++
+	}
 	delete(c.bridges, deviceID)
 	c.mu.Unlock()
 	if bridge != nil {

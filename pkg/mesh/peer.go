@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"math/rand/v2"
 	"net/netip"
 	"sync"
 	"time"
@@ -43,18 +44,21 @@ type Peer struct {
 	lastHandshake time.Time
 	// rxBytes is the peer's received-byte counter at the last observation
 	// and rxAt is when it last moved; see NoteReceive.
-	rxBytes      int64
-	rxAt         time.Time
-	lastProbe    time.Time
-	observedAt   string
-	installedKey string
-	attempting   bool
-	relayOpening bool
-	lastRelayTry time.Time
-	lastError    string
-	punchRounds  int
-	pathSwitches int
-	history      []Transition
+	rxBytes       int64
+	rxAt          time.Time
+	lastProbe     time.Time
+	observedAt    string
+	installedKey  string
+	attempting    bool
+	relayOpening  bool
+	lastRelayTry  time.Time
+	relayFailures int
+	relayRetryAt  time.Time
+	relayLostAt   time.Time
+	lastError     string
+	punchRounds   int
+	pathSwitches  int
+	history       []Transition
 }
 
 // NewPeer returns a peer in StateUnknown with the default path selector.
@@ -135,7 +139,7 @@ func (p *Peer) markInstalled(key string) {
 func (p *Peer) beginRelay(now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.revoked || p.relayOpening || (!p.lastRelayTry.IsZero() && now.Sub(p.lastRelayTry) < 5*time.Second) {
+	if p.revoked || p.relayOpening || now.Before(p.relayRetryAt) || (!p.lastRelayTry.IsZero() && now.Sub(p.lastRelayTry) < 5*time.Second) {
 		return false
 	}
 	p.relayOpening = true
@@ -147,6 +151,38 @@ func (p *Peer) endRelay() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.relayOpening = false
+}
+
+// Spread synchronous failures across clients. A long blocking dial already
+// consumed its delay. Do not extend the connection window or create timers.
+func (p *Peer) relayFailed(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.relayFailures = min(p.relayFailures+1, 3)
+	backoff := (5 * time.Second) << (p.relayFailures - 1)
+	p.relayRetryAt = p.lastRelayTry.Add(backoff).Add(time.Duration(rand.Int64N(int64(time.Second))))
+	if p.relayRetryAt.Before(now) {
+		p.relayRetryAt = now.Add(time.Second)
+	}
+}
+
+func (p *Peer) relayLost(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.relayLostAt.IsZero() {
+		p.relayLostAt = now
+	}
+}
+
+func (p *Peer) relayAttached(now time.Time) (time.Duration, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	start := p.relayLostAt
+	p.relayLostAt, p.relayRetryAt, p.relayFailures = time.Time{}, time.Time{}, 0
+	if start.IsZero() || start.After(now) {
+		return 0, false
+	}
+	return now.Sub(start), true
 }
 
 // NoteObservedEndpoint stores the endpoint WireGuard reports, which is the

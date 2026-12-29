@@ -292,6 +292,7 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	daemon.Pairing = pairing
 	if current.IsOwner && cfg.Pairing.ApprovalRequired {
 		controller.RefreshCredential = pairing.refreshCredential
+		pairing.watchRotationProgress()
 	} else if !current.IsOwner && cfg.Pairing.ApprovalRequired && len(current.Members) == 1 {
 		controller.CredentialOwner = current.Members[0]
 		controller.CredentialAddress = current.MemberAddresses[current.Members[0]]
@@ -313,6 +314,7 @@ func runDaemon(ctx context.Context, cfg config.Config, logOut io.Writer, newMana
 	if daemon.subnets != nil {
 		pairing.gateway = daemon.subnets
 		daemon.subnets.restore(runCtx)
+		controller.ProvideSubnetRoutes = pairing.provideSubnetRoutes
 		go daemon.subnets.monitor(runCtx)
 	} else if keeper, ok := wg.(forwardingKeeper); ok && current.IsOwner {
 		go maintainIsolation(runCtx, keeper, logger)
@@ -427,10 +429,25 @@ func (d *Daemon) Stop() { d.downOnce.Do(d.down) }
 func (d *Daemon) persistLoop(ctx context.Context) {
 	ticker := time.NewTicker(PersistInterval)
 	defer ticker.Stop()
+	var records <-chan struct{}
+	var check <-chan time.Time
+	if d.Pairing != nil {
+		records = d.Pairing.rotationWake
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-records:
+			// Coalesce bursts in this existing worker. The peer record TTL
+			// is shorter than PersistInterval, even for brief connections.
+			records = nil
+			check = time.After(2 * time.Second)
+		case <-check:
+			check = nil
+			if d.Pairing.persistRotationProgress() {
+				records = d.Pairing.rotationWake
+			}
 		case <-ticker.C:
 			d.persist()
 		}
@@ -438,6 +455,9 @@ func (d *Daemon) persistLoop(ctx context.Context) {
 }
 
 func (d *Daemon) persist() {
+	if d.Pairing != nil {
+		d.Pairing.persistRotationProgress()
+	}
 	runtime := state.Runtime{Sequence: d.Controller.Sequence(), ProtocolVersion: protocol.Version}
 	if virtual := d.Controller.VirtualIP(); virtual.IsValid() {
 		runtime.VirtualIP = virtual.String()
@@ -518,6 +538,8 @@ func (d *Daemon) Status(ctx context.Context) diagnostics.Status {
 	status.DHTEnabled, status.DHTPeers, status.DHTRoutes = d.Controller.DiscoveryStatus()
 	status.DHTFallbackActive = status.DHTEnabled && d.Controller.DiscoveryFallbackActive()
 	status.DHTLANPeers = d.Controller.DiscoveryLANPeers()
+	status.DHTLookup = d.Controller.LookupSummary()
+	status.ObserveConnections(d.Controller, time.Now())
 	return status
 }
 

@@ -50,16 +50,20 @@ func TestAgentsPreserveDatagramsAndClose(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("connect timed out")
 	}
-	for _, direction := range [][2]net.Conn{{ac, bc}, {bc, ac}} {
+	// Pion ICE's read deadline is a stub. Close on timeout so a lost UDP
+	// datagram produces a precise failure instead of wedging the whole suite.
+	stop := context.AfterFunc(ctx, func() { a.Close(); b.Close() })
+	defer stop()
+	for i, direction := range [][2]net.Conn{{ac, bc}, {bc, ac}} {
 		for _, size := range []int{1, 148, 1328, 2048} {
 			want := bytes.Repeat([]byte{byte(size % 251)}, size)
-			if _, err := direction[0].Write(want); err != nil {
-				t.Fatal(err)
+			if n, err := direction[0].Write(want); err != nil || n != size {
+				t.Fatalf("direction %d write %d bytes: n=%d err=%v", i, size, n, err)
 			}
 			got := make([]byte, 4096)
 			n, err := direction[1].Read(got)
 			if err != nil || !bytes.Equal(got[:n], want) {
-				t.Fatalf("packet size %d: n=%d err=%v", size, n, err)
+				t.Fatalf("direction %d packet size %d: n=%d err=%v", i, size, n, err)
 			}
 		}
 	}

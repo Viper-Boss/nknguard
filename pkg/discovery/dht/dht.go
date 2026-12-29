@@ -69,11 +69,12 @@ type Options struct {
 
 // Backend implements discovery.Discovery.
 type Backend struct {
-	index  map[peer.ID]replica
-	opts   Options
-	host   host.Host
-	mdns   io.Closer
-	cancel context.CancelFunc
+	index      map[peer.ID]replica
+	lastLookup discovery.LookupSummary
+	opts       Options
+	host       host.Host
+	mdns       io.Closer
+	cancel     context.CancelFunc
 
 	mu          sync.RWMutex
 	own         []byte

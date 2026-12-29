@@ -9,17 +9,18 @@ Android 维护者发布包保持原有签名，版本号递增，可覆盖升级
 ## NAS
 
 1. 打开后台 **系统更新 → 检查更新**。
-2. 在发布页下载与处理器、安装方式相符的 `NKNGuard-NAS-Update-…zip`。
+2. 默认自动下载并验证匹配的正式版。显示「已准备好」后点「立即更新」。若飞牛提示确认，请核对安装包指纹并在 3 分钟内确认。旧版遇到 10900 且没有确认入口时，请在飞牛应用中心手动上传同架构 FPK 并选择升级，保留应用数据。
+3. 如需手动上传，请在发布页下载与处理器、安装方式相符的 `NKNGuard-NAS-Update-…zip`。
    - 数据盘上的独立服务使用 `linux-amd64` 或 `linux-arm64`。
    - 应用中心 FPK 安装使用 `fnos-amd64` 或 `fnos-arm64`。
-3. 选择更新包，点击 **上传并更新**。仅在你确认后开始；安装时连接会短暂断开。
-4. 更新完成后刷新。原有管理密码、设备密钥、配对、虚拟 IP 与配置保持不变。
+4. 选择更新包，点击 **上传并更新**。仅在你确认后开始；安装时连接会短暂断开。
+5. 更新完成后刷新。原有管理密码、设备密钥、配对、虚拟 IP 与配置保持不变。
 
 更新包包含发布目录、Ed25519 签名及对应程序 / FPK，上传后验证签名、版本、大小、SHA256 和处理器架构。拒绝旧版本、损坏包、其他架构、路径穿越和额外文件。独立服务使用单独的更新进程，启动验证失败时恢复旧程序；成功后仅保留一份 `.previous` 程序作为备份。FPK 交给飞牛应用中心升级，应用中心还可直接导入 FPK。
 
 NAS 更新只支持现有 `nknguard.service` 独立服务与标准应用中心安装，其他自行定制的服务请使用自己的安装管理器。首次从没有“系统更新”按钮的旧版升级，需要先通过原部署方式更新一次程序。
 
-检查更新仅访问 GitHub，不定时下载、不持续写硬盘。只有手动升级才暂存更新包并写入少量任务状态；临时文件在任务结束时清理。系统更新不创建新身份。
+启用自动下载后，服务启动约 1 至 1.5 分钟后首次检查 GitHub，随后约每 6 小时检查一次，失败后约半小时重试。已验证的更新包会保存在本机等待确认，不会自动安装。系统更新不创建新身份。
 
 ## Android
 
@@ -31,13 +32,21 @@ NAS 更新只支持现有 `nknguard.service` 独立服务与标准应用中心�
 
 ## 维护者发布流程
 
-推送 `v…` 标签或 `release/v…` 分支后，工作流构建所有安装包并创建草稿。维护者在持有原 APK 签名和发布签名密钥的设备上运行：
+本地试用无需创建标签或草稿。准备 Python 3.11+、cryptography 40+、Android SDK 的 aapt 和 apksigner。把两种架构的 Linux 程序、飞牛 FPK、Windows 安装器和便携包、UNSIGNED-NKNGuard-Android-preview.apk 放在同一输入目录。输出目录必须尚不存在。下面的操作只读取本地文件。
 
 ```sh
-python3 packaging/finalize-release.py v0.2.15-preview.2 --work /private/release-stage
+python3 -I packaging/finalize-release.py "$TAG" --source "$INPUT" --work "$OUTPUT" \
+  --previous-apk "$PREVIOUS_APK" --apk-signer "$SIGNER_SCRIPT" --key "$CATALOGUE_KEY"
+python3 -I packaging/finalize-release.py "$TAG" --action verify --work "$OUTPUT" --previous-apk "$PREVIOUS_APK"
+NKG_TEST_RELEASE_DIR="$OUTPUT" go test -count=1 -run TestLocalUpgradeMatrix ./pkg/releaseupdate
+python3 -I packaging/test_finalize.py
 ```
 
-脚本重签 APK、生成已签名目录和 NAS 更新包，再上传并公开发布。密钥和 GitHub 登录留在维护者设备，不进仓库、不进入普通 CI；更新器内只有公开验证密钥。
+也可用 `--signed-apk` 代替签名脚本。准备阶段核对 APK 签名证书、版本码递增、包名和签名前后的有效内容，再签署目录。验收要求 14 个成品与目录、签名和摘要一致。升级矩阵调用实际更新器，覆盖不同起始版本、架构错配、同版和降级拒绝。它不启动实际系统服务。
+
+备份恢复演练应在隔离设备上用受保护的备份重签候选包，并以上一版 APK 和更新器内置公钥核对。不要把私钥、密码、签名目录或登录令牌复制进仓库、普通 CI 或成品目录。
+
+获得发布授权后再创建标签或 `release/v…` 分支。工作流会创建草稿。上传前核对构建提交与试用结果。将上面的 `--action verify` 改为 `--action upload-draft` 只上传到指定草稿，并重新下载比对全部文件。用 `--action verify-draft` 可单独核对。单独执行 `--action publish --confirm-tag "$TAG"` 才会在再次核对通过后公开该草稿。带预发布后缀的版本标为预发布。Windows 安装器当前由发布目录校验，仍未加 Authenticode 签名。
 
 FPK 需要飞牛应用中心支持的数据卷。请保留已有数据，不要为了安装格式化大盘。构建校验和独立服务测试不能代替所有机型的应用中心实机验收。
 

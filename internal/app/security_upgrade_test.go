@@ -51,8 +51,12 @@ func TestOwnerCredentialRotationAndRevocation(t *testing.T) {
 	stopped := false
 	d := &Daemon{Node: n, Pairing: p, Logger: logger, down: func() { stopped = true }}
 	handler := d.rotateHandler(newLoginThrottle())
+	preview, _, err := p.rotationSnapshotLocked()
+	if err != nil || preview.Revision == "" {
+		t.Fatal("missing rotation preview")
+	}
 	rotate := func(origin, password string) int {
-		r := httptest.NewRequest(http.MethodPost, "http://localhost/api/admin/rotate", strings.NewReader("{\"current\":\""+password+"\"}"))
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/api/admin/rotate", strings.NewReader(`{"current":"`+password+`","revision":"`+preview.Revision+`"}`))
 		r.Header.Set("Origin", origin)
 		r.Header.Set("X-NKNGuard-UI", "1")
 		w := httptest.NewRecorder()

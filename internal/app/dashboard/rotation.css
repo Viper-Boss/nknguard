@@ -1,0 +1,27 @@
+.rotation-panel { margin-block: 18px; overflow-wrap: anywhere; }
+.rotation-heading { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+.rotation-heading h3 { margin: 0; }
+.rotation-heading .secondary-button { padding: 8px 13px; font-size: 12px; }
+.rotation-scope { border: 1px solid var(--line); padding: 16px; border-radius: 14px; margin-top: 17px; background: #07172929; }
+#rotation-summary { display: block; color: var(--text); font-size: 14px; line-height: 1.6; }
+#rotation-details, .rotation-member small, .rotation-help, #rotate-result { color: var(--muted); font-size: 12px; line-height: 1.6; }
+#rotation-details { display: block; margin-top: 5px; }
+#rotation-members { list-style: none; padding: 0; margin: 12px 0 0; }
+#rotation-members[data-many] { max-height: 55vh; overflow: auto; padding-right: 6px; }
+#rotation-members:empty, #rotation-details:empty, #rotation-note:empty, #rotate-result:empty { display: none; }
+.rotation-member { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 16px; padding: 13px 0; border-top: 1px solid var(--line); }
+.rotation-member:last-child { padding-bottom: 1px; }
+.rotation-member strong { display: block; font-size: 13px; font-weight: 600; line-height: 1.5; color: var(--text); }
+.rotation-member small { display: block; font: 11px/1.6 ui-monospace, monospace; }
+.rotation-help { grid-column: 1 / -1; }
+.rotation-badge { justify-self: start; padding: 4px 9px; font-size: 11px; background: #8aafd21a; color: #9dbedc; border-radius: 8px; }
+.rotation-badge[data-state="confirmed"] { color: var(--accent); background: #45d6b117; }
+.rotation-badge[data-state="send_failed"], .rotation-badge[data-state="re_pair"] { color: #f4c47c; background: #f5ae4c12; }
+#rotation-note[data-warning], #rotate-result[data-warning] { color: #f4c47c; }
+#rotate-form { grid-template-columns: minmax(0, 1fr); }
+#rotate-result { color: var(--accent); }
+@media (max-width: 480px) {
+  .rotation-scope { padding: 13px; }
+  .rotation-member { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .rotation-member .rotation-badge { grid-row: 1; }
+}

@@ -11,6 +11,7 @@ import io.github.viperboss.nknguard.core.NasRegistry
 import io.github.viperboss.nknguard.core.SecretVault
 import io.github.viperboss.nknguard.core.StatusRecovery
 import io.github.viperboss.nknguard.core.CrashReport
+import io.github.viperboss.nknguard.vpn.AutomaticConnection
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
@@ -34,6 +35,8 @@ class NkgApp : Application() {
         private set
     lateinit var nasRegistry: NasRegistry
         private set
+    internal lateinit var automatic: AutomaticConnection
+        private set
     @Volatile var profileBusy = false
     @Volatile private var profileEpoch = 0L
 
@@ -46,6 +49,7 @@ class NkgApp : Application() {
     private val stateLock = Any()
     @Volatile private var initialized = false
     @Volatile private var deliberateStop = false
+    @Volatile private var startupVaultError: String? = null
 
     @Volatile var info: JSONObject = JSONObject()
         private set
@@ -57,17 +61,29 @@ class NkgApp : Application() {
     override fun onCreate() {
         super.onCreate()
         nasRegistry = NasRegistry(filesDir)
+        automatic = AutomaticConnection(this)
         configureCore()
-        worker.execute { runCatching { ensureCore() }.onFailure { publishUnavailable(it.message ?: "核心启动失败") } }
+    }
+
+    // A rejected boot broadcast must not start the core or generate any keys.
+    // The activity warms up for normal UI actions including pairing links.
+    fun warmUp() {
+        worker.execute {
+            runCatching { ensureCore() }.onFailure {
+                if (it !is SecretVault.VaultException) publishUnavailable(it.message ?: "核心启动失败")
+            }
+        }
     }
 
     private fun configureCore() {
         val epoch = ++profileEpoch
-        val directory = nasRegistry.directory()
-        val currentVault = SecretVault(this, directory)
+        val slot = nasRegistry.active().id
+        val directory = nasRegistry.directory(slot)
+        val currentVault = SecretVault(directory, slot)
         vault = currentVault
         core = CoreProcess(this, { name, data ->
             if (epoch == profileEpoch) handleEvent(name, data, currentVault, epoch)
+            else if (name == "secrets") throw SecretVault.VaultException("配置已切换")
         }, { generation ->
             if (epoch == profileEpoch && generation == core.generation) {
                 initialized = false
@@ -83,6 +99,7 @@ class NkgApp : Application() {
     fun selectNas(id: String) {
         synchronized(initLock) {
             if (nasRegistry.active().id == id) return
+            automatic.disable()
             deliberateStop = true
             try {
                 core.stop()
@@ -108,11 +125,13 @@ class NkgApp : Application() {
             publishStatus(status)
             return
         }
+        automatic.disable()
         core.call("pair", JSONObject().put("uri", uri).put("name", name))
     }
 
     fun removeNas(id: String) {
         if (nasRegistry.active().id == id) {
+            automatic.disable()
             core.call("forget", timeoutMillis = 20_000)
             val next = nasRegistry.list().firstOrNull { it.id != id } ?: nasRegistry.add()
             selectNas(next.id)
@@ -151,46 +170,82 @@ class NkgApp : Application() {
      * Starts the core if needed and gives it the stored secrets. Blocking;
      * call from [worker] or the VPN service's own thread.
      */
-    fun ensureCore(): JSONObject {
+    fun ensureCore(): JSONObject = initializeCore(null)
+
+    /** The confirmation dialog is bound to the selected profile, even if the user
+     * switches NAS or the original vault becomes readable while it is visible. */
+    fun recoverCredentials(profileId: String) = initializeCore(profileId)
+
+    private fun initializeCore(recoveryProfile: String?): JSONObject {
         synchronized(initLock) {
-            if (core.isRunning && initialized) return info
-            core.start()
-            val secrets = try {
-                vault.load()
-            } catch (error: SecretVault.VaultException) {
-                // The Keystore key is gone (for example after a system
-                // restore); the old identity cannot be recovered.
-                vault.quarantine()
-                main.post { listeners.forEach { it.onCoreProblem("本机密钥已无法读取，已重新生成设备身份，需要重新配对") } }
-                emptyMap()
+            if (recoveryProfile != null) {
+                check(!profileBusy && recoveryProfile == nasRegistry.active().id &&
+                    status.optString("phase") == "credentials_unavailable") { "配置已变化，请重新确认" }
+                automatic.disable()
             }
-            val args = NetworkInfo.describe(this)
-                .put("secrets", JSONObject(secrets))
-                .put("device_name", defaultDeviceName)
-            info = core.call("init", args)
-            initialized = true
-            publishStatus(core.call("status", timeoutMillis = 5_000))
-            return info
+            if (core.isRunning && initialized) return info
+            val secrets = try {
+                vault.load(
+                    resetIfUnreadable = recoveryProfile != null,
+                    hasSavedNas = nasRegistry.active().nasId.isNotEmpty(),
+                )
+            } catch (error: SecretVault.VaultException) {
+                publishStatus(StatusRecovery.credentialsUnavailable(error.message.orEmpty()))
+                throw error
+            }
+            startupVaultError = null
+            try {
+                core.start()
+                val args = NetworkInfo.describe(this)
+                    .put("secrets", JSONObject(secrets))
+                    .put("device_name", defaultDeviceName)
+                val result = core.call("init", args)
+                val current = core.call("status", timeoutMillis = 5_000)
+                info = result
+                initialized = true
+                publishStatus(current)
+                return info
+            } catch (error: Exception) {
+                // Do not reuse a half-initialized child after a failed save,
+                // IPC timeout or interrupted reset. Retry from disk next time.
+                initialized = false
+                val previous = deliberateStop
+                deliberateStop = true
+                try { core.stop() } finally { deliberateStop = previous }
+                startupVaultError?.let { message ->
+                    publishStatus(StatusRecovery.credentialsUnavailable(message))
+                    throw SecretVault.VaultException(message, error)
+                }
+                throw error
+            }
         }
     }
 
     /** Asks the core for its status and publishes it. Blocking. */
     fun refreshStatus(): JSONObject {
         synchronized(initLock) {
-        val current = try {
-            if (!core.isRunning || !initialized) ensureCore()
-            core.call("status", timeoutMillis = 5_000)
-        } catch (error: CoreException) {
-            StatusRecovery.unavailable(status, error.message ?: "核心暂时无法响应")
-        }
-        publishStatus(current)
-        return current
+            val current = try {
+                if (!core.isRunning || !initialized) {
+                    ensureCore()
+                    return status
+                }
+                core.call("status", timeoutMillis = 5_000)
+            } catch (_: SecretVault.VaultException) {
+                return status
+            } catch (error: CoreException) {
+                StatusRecovery.unavailable(status, error.message ?: "核心暂时无法响应")
+            }
+            publishStatus(current)
+            return current
         }
     }
 
     private fun publishStatus(current: JSONObject, epoch: Long = profileEpoch) {
         synchronized(stateLock) {
             if (epoch != profileEpoch) return
+            if (current.optBoolean("revoked") || current.optString("phase") == "not_paired") {
+                automatic.disable()
+            }
             status = current
             runCatching { nasRegistry.remember(current) }
             main.post { if (epoch == profileEpoch) listeners.forEach { it.onStatus(current) } }
@@ -203,9 +258,17 @@ class NkgApp : Application() {
         when (name) {
             // Must finish before the next line is read: the response that
             // follows may report success that depends on this secret.
-            "secrets" -> currentVault.save(data.getJSONObject("values").let { values ->
-                values.keys().asSequence().associateWith { values.getString(it) }
-            })
+            "secrets" -> synchronized(stateLock) {
+                if (epoch != profileEpoch || currentVault !== vault) throw SecretVault.VaultException("配置已切换")
+                try {
+                    currentVault.save(data.getJSONObject("values").let { values ->
+                        values.keys().asSequence().associateWith { values.getString(it) }
+                    })
+                } catch (error: SecretVault.VaultException) {
+                    if (!initialized) startupVaultError = error.message
+                    throw error
+                }
+            }
             "status" -> publishStatus(data, epoch)
             "pair_status" -> {
                 pairStatus = data
@@ -213,6 +276,7 @@ class NkgApp : Application() {
                 if (data.optString("stage") == "approved") worker.execute { synchronized(initLock) { if (epoch == profileEpoch) runCatching { info = core.call("init", JSONObject()) } } }
             }
             "revoked" -> {
+                automatic.disable()
                 val message = data.optString("message", "NAS 已撤销本机授权")
                 main.post { if (epoch == profileEpoch) listeners.forEach { it.onRevoked(message) } }
             }
@@ -223,8 +287,10 @@ class NkgApp : Application() {
     fun diagnostics(): String {
         val core = try {
             this.core.call("diagnostics", timeoutMillis = 5_000).optString("text")
-        } catch (error: Exception) {
-            "core unavailable: ${error.message}\n" + this.core.logs.snapshot().takeLast(40).joinToString("\n")
+        } catch (_: Exception) {
+            if (status.optString("phase") == "credentials_unavailable") {
+                "phase: credentials_unavailable\n"
+            } else "phase: core_unavailable\n"
         }
         val version = try {
             packageManager.getPackageInfo(packageName, 0).versionName
@@ -240,11 +306,7 @@ class NkgApp : Application() {
             // export arbitrary stderr, which could contain sensitive data.
             this@NkgApp.core.logs.snapshot().filter { it.matches(Regex("core exited with status -?[0-9]+")) }
                 .takeLast(5).forEach { append(it).append('\n') }
-            val crash = CrashReport.extract(this@NkgApp.core.logs.snapshot())
-            if (crash.isNotEmpty()) {
-                append("\nlast core crash (redacted, memory only):\n")
-                crash.forEach { append(it).append('\n') }
-            }
+            if (CrashReport.extract(this@NkgApp.core.logs.snapshot()).isNotEmpty()) append("core_crash: detected\n")
         }
     }
 }

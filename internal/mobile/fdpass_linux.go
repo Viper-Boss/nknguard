@@ -36,8 +36,8 @@ type FDReceiver struct {
 }
 
 type earlyFD struct {
-	fd int
-	at time.Time
+	fd     int
+	expiry *time.Timer
 }
 
 // earlyLimit bounds descriptors held for a connect that has not arrived.
@@ -72,8 +72,13 @@ func (r *FDReceiver) Receive(ctx context.Context, token string) (int, error) {
 		r.mu.Unlock()
 		return -1, errors.New("TUN socket closed")
 	}
+	if _, exists := r.waiting[token]; exists {
+		r.mu.Unlock()
+		return -1, errors.New("duplicate TUN token")
+	}
 	if held, ok := r.early[token]; ok {
 		delete(r.early, token)
+		held.expiry.Stop()
 		r.mu.Unlock()
 		return held.fd, nil
 	}
@@ -82,18 +87,24 @@ func (r *FDReceiver) Receive(ctx context.Context, token string) (int, error) {
 	defer func() {
 		r.mu.Lock()
 		delete(r.waiting, token)
+		// Delivery and cancellation may race. Drain under the same lock as
+		// the sender so no descriptor can arrive after the final check.
+		select {
+		case fd := <-delivery:
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+		default:
+		}
 		r.mu.Unlock()
 	}()
 	select {
 	case fd := <-delivery:
+		if fd < 0 {
+			return -1, errors.New("TUN socket closed")
+		}
 		return fd, nil
 	case <-ctx.Done():
-		// A descriptor that arrives after we gave up must not leak.
-		select {
-		case fd := <-delivery:
-			_ = unix.Close(fd)
-		default:
-		}
 		return -1, fmt.Errorf("the app did not hand over the VPN interface: %w", ctx.Err())
 	}
 }
@@ -106,7 +117,14 @@ func (r *FDReceiver) Close() error {
 		return nil
 	}
 	r.closed = true
+	for _, delivery := range r.waiting {
+		select {
+		case delivery <- -1:
+		default:
+		}
+	}
 	for token, held := range r.early {
+		held.expiry.Stop()
 		_ = unix.Close(held.fd)
 		delete(r.early, token)
 	}
@@ -165,41 +183,41 @@ func (r *FDReceiver) handle(conn *net.UnixConn) {
 	}
 	r.mu.Lock()
 	delivery, ok := r.waiting[token]
-	if !ok {
-		accepted := r.holdEarlyLocked(token, fds[0])
-		r.mu.Unlock()
-		if accepted {
-			_, _ = conn.Write([]byte("ok\n"))
-		} else {
-			_, _ = conn.Write([]byte("rejected\n"))
+	accepted := false
+	if ok && !r.closed {
+		select {
+		case delivery <- fds[0]:
+			accepted = true
+		default:
 		}
-		return
+	} else {
+		accepted = r.holdEarlyLocked(token, fds[0], 15*time.Second)
 	}
 	r.mu.Unlock()
-	select {
-	case delivery <- fds[0]:
+	if accepted {
 		_, _ = conn.Write([]byte("ok\n"))
-	default:
+	} else {
 		_ = unix.Close(fds[0])
+		_, _ = conn.Write([]byte("rejected\n"))
 	}
 }
 
-func (r *FDReceiver) holdEarlyLocked(token string, fd int) bool {
-	now := time.Now()
-	for held, entry := range r.early {
-		if now.Sub(entry.at) > 30*time.Second {
-			_ = unix.Close(entry.fd)
-			delete(r.early, held)
-		}
-	}
-	if previous, ok := r.early[token]; ok {
-		_ = unix.Close(previous.fd)
-	}
-	if token == "" || r.closed || len(r.early) >= earlyLimit {
-		_ = unix.Close(fd)
+func (r *FDReceiver) holdEarlyLocked(token string, fd int, ttl time.Duration) bool {
+	if _, exists := r.early[token]; exists || token == "" || r.closed || len(r.early) >= earlyLimit {
 		return false
 	}
-	r.early[token] = earlyFD{fd: fd, at: now}
+	// A rejected command must not leave a VPN alive until some future
+	// handover. Check timer identity because fd numbers can be reused.
+	var expiry *time.Timer
+	expiry = time.AfterFunc(ttl, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if entry, ok := r.early[token]; ok && entry.expiry == expiry {
+			delete(r.early, token)
+			_ = unix.Close(entry.fd)
+		}
+	})
+	r.early[token] = earlyFD{fd: fd, expiry: expiry}
 	return true
 }
 

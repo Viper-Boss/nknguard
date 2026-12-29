@@ -18,9 +18,7 @@
 // Privacy: the subscribing key is derived one-way from the device's NKN seed
 // (DeriveSeed), so the public subscriber list cannot be linked to the NKN
 // address the device uses for signalling. Only that public key, the topic and
-// the duration are published. Statistics are on by default and can be turned
-// off; from then on nothing more is submitted or renewed, and what is already
-// on chain expires by itself.
+// the duration are published. NKN builds renew automatically.
 package usagestats
 
 import (
@@ -123,21 +121,17 @@ type Status struct {
 }
 
 type fileState struct {
-	// Enabled is the user's choice; nil means the default applies.
-	Enabled *bool                `json:"enabled,omitempty"`
 	Renewed map[string]time.Time `json:"renewed,omitempty"`
 }
 
-// Reporter checks in once per window per day while enabled and reads counts.
+// Reporter checks in once per window per day and reads counts.
 type Reporter struct {
 	// Chain is nil in builds without NKN support.
 	Chain Chain
-	// Path is the JSON file holding the switch and the last check-ins. It
+	// Path is the JSON file holding the last check-ins. It
 	// holds no secrets.
-	Path string
-	// DefaultEnabled applies until the user has chosen.
-	DefaultEnabled bool
-	Logger         *slog.Logger
+	Path   string
+	Logger *slog.Logger
 	// Now is for tests.
 	Now func() time.Time
 
@@ -147,7 +141,6 @@ type Reporter struct {
 	lastErr  string
 	counts   Counts
 	countsAt time.Time
-	wake     chan struct{}
 	countMu  sync.Mutex
 }
 
@@ -159,7 +152,6 @@ func (r *Reporter) init() {
 		if r.Logger == nil {
 			r.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 		}
-		r.wake = make(chan struct{}, 1)
 		r.state = r.load()
 	})
 }
@@ -184,8 +176,7 @@ func (r *Reporter) load() fileState {
 
 // refresh re-reads the file; the caller holds r.mu. More than one process
 // may share the file (the Windows window and its background service), so
-// every decision and every write starts from what is on disk: a choice made
-// in one process is never overwritten by another's stale copy.
+// re-read renewal times before updating them.
 func (r *Reporter) refresh() {
 	if r.Path != "" {
 		r.state = r.load()
@@ -211,49 +202,7 @@ func (r *Reporter) save() error {
 	return os.Rename(tmp, r.Path)
 }
 
-// Enabled reports whether statistics are on.
-func (r *Reporter) Enabled() bool {
-	r.init()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.refresh()
-	return r.enabledLocked()
-}
-
-func (r *Reporter) enabledLocked() bool {
-	if r.state.Enabled != nil {
-		return *r.state.Enabled
-	}
-	return r.DefaultEnabled
-}
-
-// SetEnabled records the user's choice. Turning statistics off stops all
-// transactions; it does not submit one to unsubscribe, the subscriptions
-// simply expire. The check-in times are kept, so switching off and on again
-// does not exceed one submission per window and day.
-func (r *Reporter) SetEnabled(enabled bool) error {
-	r.init()
-	r.mu.Lock()
-	r.refresh()
-	r.state.Enabled = &enabled
-	if !enabled {
-		r.lastErr = ""
-	}
-	err := r.save()
-	r.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if enabled {
-		select {
-		case r.wake <- struct{}{}:
-		default:
-		}
-	}
-	return nil
-}
-
-// Run checks in while enabled until ctx ends.
+// Run renews subscriptions while the application runs.
 func (r *Reporter) Run(ctx context.Context) {
 	r.init()
 	if r.Chain == nil {
@@ -261,15 +210,12 @@ func (r *Reporter) Run(ctx context.Context) {
 	}
 	for {
 		wait := checkEvery
-		if r.Enabled() {
-			if !r.checkIn(ctx) {
-				wait = retryAfter
-			}
+		if !r.checkIn(ctx) {
+			wait = retryAfter
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.wake:
 		case <-time.After(wait):
 		}
 	}
@@ -297,7 +243,7 @@ func (r *Reporter) checkIn(ctx context.Context) bool {
 	windows := r.due()
 	var failures []string
 	for _, window := range windows {
-		if !r.Enabled() || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return true
 		}
 		if err := r.Chain.Subscribe(ctx, window.Topic, window.Blocks); err != nil {
@@ -315,7 +261,7 @@ func (r *Reporter) checkIn(ctx context.Context) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(failures) > 0 && r.enabledLocked() {
+	if len(failures) > 0 {
 		r.lastErr = strings.Join(failures, "; ")
 		r.Logger.Info("usage statistics: check-in failed; will retry", "component", "usage", "error", r.lastErr)
 		return false
@@ -387,13 +333,13 @@ func missing(c Counts) int {
 	return n
 }
 
-// Status returns the switch, the counts and the last check-in.
+// Status returns the counts and the last check-in.
 func (r *Reporter) Status(ctx context.Context, force bool) Status {
 	counts := r.Counts(ctx, force)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.refresh()
-	status := Status{Enabled: r.enabledLocked(), Counts: counts, LastError: r.lastErr}
+	status := Status{Enabled: r.Chain != nil, Counts: counts, LastError: r.lastErr}
 	for _, last := range r.state.Renewed {
 		if last.After(status.LastCheckIn) {
 			status.LastCheckIn = last

@@ -2,7 +2,12 @@ const byId = id => document.getElementById(id);
 const setText = (id, value) => { byId(id).textContent = value ?? '—'; };
 const pathLabel = path => ({'direct-wg':'WireGuard 直连','nkn-relay':'NKN 中继','none':'等待连接'})[path] || '等待连接';
 const stateLabel = state => ({'DIRECT':'已直连','RELAY':'已中继','PUNCHING':'正在打洞','RELAY_CONNECTING':'建立中继','OFFLINE':'离线'})[state] || '连接中';
-const connectionLabel = peer => peer.connection_phase === 'reconnecting' ? `正在重连 · ${peer.recovery_remaining_seconds} 秒` : peer.connection_phase === 'connecting' ? `正在连接 · ${peer.recovery_remaining_seconds} 秒` : peer.connection_phase === 'disconnected' ? '已断开' : peer.connection_phase === 'idle' ? '等待客户端连接' : stateLabel(peer.state);
+function connectionLabel(peer) {
+  const title = peer.health?.connection_label || ({
+    reconnecting: '正在重连', connecting: '正在连接', disconnected: '已断开', idle: '等待客户端连接'
+  })[peer.connection_phase] || stateLabel(peer.state);
+  return hasRecoveryClock(peer) ? `${title} · ${peer.recovery_remaining_seconds} 秒` : title;
+}
 const natLabel = value => ({'endpoint-independent':'映射稳定','address-dependent':'映射随目标变化','open':'公网 · 无地址转换','unknown':'尚未测定'})[value] || '未知';
 const natHint = value => ({'endpoint-independent':'端点无关映射 · 具体锥型待测定','address-dependent':'映射受限 · 可能需要中继','open':'直接连接公网','unknown':'等待自动探测'})[value] || '等待自动探测';
 let currentStatus = null;
@@ -61,10 +66,70 @@ function badge(path) {
   return element;
 }
 
+function hasRecoveryClock(peer) {
+  return ['connecting', 'reconnecting'].includes(peer.connection_phase)
+    && Number.isFinite(peer.recovery_remaining_seconds) && peer.recovery_remaining_seconds > 0;
+}
+
 function attachRecoveryClock(element, peer, prefix = '') {
-  if (!['connecting', 'reconnecting'].includes(peer.connection_phase)) return;
+  if (!hasRecoveryClock(peer)) return;
   element.dataset.recoveryUntil = String(Date.now() + peer.recovery_remaining_seconds * 1000);
-  element.dataset.recoveryPrefix = prefix + (peer.connection_phase === 'reconnecting' ? '正在重连' : '正在连接');
+  element.dataset.recoveryPrefix = prefix + (peer.health?.connection_label || (peer.connection_phase === 'reconnecting' ? '正在重连' : '正在连接'));
+}
+
+function observedPeers(status) {
+  return (Array.isArray(status.peers) ? status.peers : []).map(peer => {
+    const health = status.connections?.[peer.device_id];
+    if (!health) return peer;
+    // A cached path or a ready bridge alone must never light up the counter.
+    const path = health.connection_step === 'direct' && peer.path === 'direct-wg' ? peer.path
+      : health.connection_step === 'relay' && peer.path === 'nkn-relay' ? peer.path : 'none';
+    return {...peer, health, path, recovery_remaining_seconds:health.recovery_remaining_seconds || 0};
+  });
+}
+
+function formatConnectionTime(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.floor(ms)} 毫秒`;
+  if (ms < 60000) return `${Math.floor(ms / 100) / 10} 秒`;
+  const minutes = Math.floor(ms / 60000);
+  return minutes < 60 ? `${minutes} 分 ${Math.floor(ms / 1000) % 60} 秒`
+    : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+function renderConnectionHealth(peers) {
+  const list = byId('peer-health-list');
+  list.replaceChildren();
+  const node = (tag, cls, text = '') => {
+    const el = document.createElement(tag);
+    el.className = cls;
+    el.textContent = text;
+    return el;
+  };
+  if (!peers.length) {
+    list.append(node('div', 'empty', '暂无连接记录。已配对的设备发起连接后，进度会显示在这里。'));
+    return;
+  }
+  for (const peer of peers) {
+    const health = peer.health || {};
+    const row = node('div', 'peer-health-row');
+    const body = node('div', 'peer-health-body');
+    const title = node('div', 'peer-health-title');
+    const stage = badge(peer.path);
+    stage.textContent = connectionLabel(peer);
+    stage.dataset.step = health.connection_step || '';
+    attachRecoveryClock(stage, peer);
+    title.append(node('strong', '', peer.name || peer.device_id), stage);
+    body.append(title, node('p', '', health.connection_hint || '等待更新连接状态。'));
+    row.append(body);
+    const ended = peer.connection_phase === 'disconnected';
+    for (const [name, value] of [[ended ? '上次会话时长' : '本次会话时长', health.elapsed_ms], ['首次握手耗时', health.first_handshake_ms]]) {
+      const metric = node('div', 'peer-health-time');
+      metric.append(node('small', '', name), node('b', '', formatConnectionTime(value)));
+      row.append(metric);
+    }
+    list.append(row);
+  }
 }
 
 function renderDevices(peers) {
@@ -91,8 +156,20 @@ function renderDevices(peers) {
     const row = table.insertRow();
     const name = row.insertCell(); const strong = document.createElement('b'); strong.textContent = peer.name || peer.device_id; name.append(strong);
     row.insertCell().textContent = peer.virtual_ip || '—';
-    const pathBadge = badge(peer.path); if(peer.connection_phase === 'reconnecting' || peer.connection_phase === 'connecting' || peer.connection_phase === 'disconnected') pathBadge.textContent=connectionLabel(peer); attachRecoveryClock(pathBadge,peer); row.insertCell().append(pathBadge);
-    row.insertCell().textContent = formatHandshake(peer.last_handshake);
+    const pathBadge = badge(peer.path);
+    if (peer.path !== 'direct-wg' && peer.path !== 'nkn-relay') pathBadge.textContent = connectionLabel(peer);
+    pathBadge.title = peer.health?.connection_hint || '';
+    pathBadge.dataset.step = peer.health?.connection_step || '';
+    attachRecoveryClock(pathBadge,peer);
+    row.insertCell().append(pathBadge);
+    const handshake = row.insertCell();
+    handshake.textContent = formatHandshake(peer.last_handshake);
+    if (Number.isFinite(peer.health?.first_handshake_ms)) {
+      const first = document.createElement('small');
+      first.className = 'device-first-handshake';
+      first.textContent = `首次耗时 ${formatConnectionTime(peer.health.first_handshake_ms)}`;
+      handshake.append(first);
+    }
     const action = row.insertCell(); const button = document.createElement('button'); button.className = 'secondary-button'; button.textContent = '重试直连';
     button.disabled = peer.path === 'direct-wg';
     button.addEventListener('click', () => reconnect(peer.device_id)); action.append(button);
@@ -101,7 +178,7 @@ function renderDevices(peers) {
 
 function render(status) {
   currentStatus = status;
-  const peers = Array.isArray(status.peers) ? status.peers : [];
+  const peers = observedPeers(status);
   const direct = peers.filter(p => p.path === 'direct-wg').length;
   const relay = peers.filter(p => p.path === 'nkn-relay').length;
   const online = direct + relay;
@@ -145,6 +222,7 @@ function render(status) {
   setText('detail-router-endpoint', status.router_mapping?.endpoint || '暂无公网映射');
   setText('detail-fallback', status.metrics?.relay_fallback_count);
   renderDevices(peers);
+  renderConnectionHealth(peers);
   lastUpdate = Date.now();
   setText('updated', '刚刚更新');
 }
@@ -202,9 +280,6 @@ function renderUsage(status) {
   currentUsage = status;
   window.dispatchEvent(new CustomEvent('nknguard-usage', {detail: status}));
   const counts = status.counts || {};
-  const toggle = byId('usage-enabled');
-  toggle.checked = !!status.enabled;
-  toggle.disabled = false;
   const missing = ['day','month','quarter'].filter(key => typeof counts[key] !== 'number').length;
   byId('network-usage-message').textContent = missing ? `${missing} 项暂未读取成功，可稍后刷新` : '统计已更新';
 }
@@ -224,24 +299,6 @@ async function refreshUsage(force) {
     button.disabled = false;
   }
 }
-async function setUsage(event) {
-  const toggle = event.target;
-  const enabled = toggle.checked;
-  const message = byId('usage-switch-message');
-  toggle.disabled = true;
-  message.textContent = '正在保存…';
-  try {
-    const response = await dashboardFetch('/api/usage', {method:'POST', headers:{'Content-Type':'application/json','X-NKNGuard-UI':'1'}, body:JSON.stringify({enabled})});
-    if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
-    renderUsage(await response.json());
-    message.textContent = enabled ? '已开启' : '已关闭，不再提交统计';
-  } catch (error) {
-    toggle.checked = !enabled;
-    toggle.disabled = false;
-    message.textContent = `操作失败：${error.message}`;
-  }
-}
-byId('usage-enabled').addEventListener('change', setUsage);
 byId('refresh-usage').addEventListener('click', () => refreshUsage(true));
 
 async function postAction(route) {

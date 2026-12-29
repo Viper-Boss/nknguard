@@ -136,8 +136,12 @@ func (d *Dispatcher) Dispatch(ctx context.Context, inbound Inbound) error {
 		d.reject(inbound, ErrNoHandler)
 		return ErrNoHandler
 	}
-	if inbound.ViaSecondary && inbound.Envelope.Type == protocol.TypeICEOffer {
-		ctx = context.WithValue(ctx, secondaryOfferKey{}, inbound.Envelope.FromDeviceID)
+	if inbound.ViaSecondary {
+		// A DHT peer address must never stand in for a paired NKN source.
+		inbound.Source = ""
+		if inbound.Envelope.Type == protocol.TypeICEOffer {
+			ctx = context.WithValue(ctx, secondaryOfferKey{}, inbound.Envelope.FromDeviceID)
+		}
 	}
 	if err := handler(context.WithValue(ctx, sourceContextKey{}, inbound.Source), inbound.Envelope); err != nil {
 		d.reject(inbound, err)

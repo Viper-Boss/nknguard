@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 
 // Prepared is what the app needs to build the VpnService interface.
 type Prepared struct {
+	RoutePlan
 	VirtualIP    string   `json:"virtual_ip"`
 	PrefixBits   int      `json:"prefix_bits"`
 	OverlayCIDR  string   `json:"overlay_cidr"`
@@ -75,7 +77,11 @@ func (a *Agent) prepare() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	plan := planRoutes(subnets, a.localPrefixes)
+	a.mu.Unlock()
 	return Prepared{
+		RoutePlan: plan,
 		VirtualIP: virtual.String(), PrefixBits: OverlayCIDR.Bits(), OverlayCIDR: OverlayCIDR.String(),
 		MTU: TunnelMTU, NASID: profile.NASID, NASAddress: profile.NASAddress,
 		RouteCIDR: route, SubnetRoutes: subnets,
@@ -104,21 +110,30 @@ func (a *Agent) virtualIP(profile Profile, deviceID string) (netip.Addr, error) 
 
 // session is one connection: from the TUN device arriving to disconnect.
 type session struct {
-	agent   *Agent
-	profile Profile
-	virtual netip.Addr
-	wg      *userspace.Manager
-	cancel  context.CancelFunc
-	done    chan struct{}
-	started time.Time
+	agent        *Agent
+	profile      Profile
+	virtual      netip.Addr
+	wg           *userspace.Manager
+	cancel       context.CancelFunc
+	done         chan struct{}
+	started      time.Time
+	configured   []string
+	tunnel       *sessionTUN
+	sessionToken string
+	ctx          context.Context
 
 	mu         sync.Mutex
+	applied    RoutePlan
 	controller *mesh.Controller
 	nknAddress string
 	nknHealth  func() nknclient.ConnectionStatus
 	phase      string
 	lastError  string
 	revoked    bool
+
+	// Serialize ticker events with terminal status from another worker.
+	statusMu sync.Mutex
+	terminal bool
 }
 
 // Session phases, reported in status events. Only "direct" and "relay" mean
@@ -135,7 +150,13 @@ const (
 	PhaseConnecting = "connecting"
 )
 
-func (a *Agent) connect(ctx context.Context, token string) (any, error) {
+type tunnelArgs struct {
+	Token         string   `json:"token"`
+	SessionToken  string   `json:"session_token"`
+	TunnelSubnets []string `json:"tunnel_subnets"`
+}
+
+func (a *Agent) connect(ctx context.Context, args tunnelArgs) (any, error) {
 	profile, err := a.pairedProfile()
 	if err != nil {
 		return nil, err
@@ -164,6 +185,16 @@ func (a *Agent) connect(ctx context.Context, token string) (any, error) {
 		a.mu.Unlock()
 		return nil, errors.New("this core cannot receive a TUN device")
 	}
+	subnets, err := a.loadSubnets(profile)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	plan := planRoutes(subnets, a.localPrefixes)
+	if args.Token == "" || !slices.Equal(args.TunnelSubnets, plan.TunnelSubnets) {
+		a.mu.Unlock()
+		return nil, errors.New("子网路由已变更，请重新连接")
+	}
 	virtual, err := a.virtualIP(profile, device.DeviceID())
 	if err != nil {
 		a.mu.Unlock()
@@ -172,23 +203,32 @@ func (a *Agent) connect(ctx context.Context, token string) (any, error) {
 	// The session outlives this request; it is stopped by disconnect or by
 	// the app closing our standard input, not by the request context.
 	sessionCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	current := &session{agent: a, profile: profile, virtual: virtual, cancel: cancel, done: make(chan struct{}), started: time.Now(), phase: PhaseConnecting}
+	current := &session{
+		agent: a, profile: profile, virtual: virtual, ctx: sessionCtx, cancel: cancel,
+		done: make(chan struct{}), started: time.Now(), phase: PhaseConnecting,
+		configured: subnets, applied: plan, sessionToken: args.Token,
+	}
 	a.session = current
 	a.mu.Unlock()
 
 	openCtx, openCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer openCancel()
-	tunDevice, err := a.OpenTUN(openCtx, token)
+	tunDevice, err := a.OpenTUN(openCtx, args.Token)
 	if err == nil {
-		current.wg = userspace.New(a.Secrets, func() (tun.Device, error) { return tunDevice, nil }, a.Logger)
+		current.tunnel = newSessionTUN(tunDevice)
+		current.wg = userspace.New(a.Secrets, func() (tun.Device, error) { return current.tunnel, nil }, a.Logger)
 		err = current.wg.EnsureInterface(ctx, wireguard.InterfaceConfig{
 			Name: "nkg0", Address: netip.PrefixFrom(virtual, OverlayCIDR.Bits()).String(), MTU: TunnelMTU,
 		})
 		if err != nil {
-			_ = tunDevice.Close()
+			_ = current.tunnel.Close()
 		}
 	}
 	if err != nil {
+		// No status worker has started yet. Replace any previous session's
+		// successful timeline even when the descriptor handoff fails.
+		current.setPhase(PhaseError, "VPN 接口启动失败")
+		current.finishConnectionHistory()
 		cancel()
 		close(current.done)
 		a.mu.Lock()
@@ -198,6 +238,36 @@ func (a *Agent) connect(ctx context.Context, token string) (any, error) {
 	}
 	a.Logger.Info("vpn interface handed to wireguard", "component", "session", "virtual_ip", virtual.String())
 	go current.run(sessionCtx, device)
+	return a.status(), nil
+}
+
+// VpnService has established a replacement interface for a different set of
+// routes. Neither the paired identity nor the WireGuard peer needs to change.
+func (a *Agent) replaceTUN(ctx context.Context, args tunnelArgs) (any, error) {
+	a.mu.Lock()
+	s := a.session
+	if s == nil || s.ctx.Err() != nil || args.SessionToken == "" || args.SessionToken != s.sessionToken {
+		a.mu.Unlock()
+		return nil, errors.New("原 VPN 会话已关闭")
+	}
+	plan := planRoutes(s.configured, a.localPrefixes)
+	a.mu.Unlock()
+	if args.Token == "" || args.Token == args.SessionToken || !slices.Equal(args.TunnelSubnets, plan.TunnelSubnets) {
+		return nil, errors.New("子网路由已变更，请重新连接")
+	}
+	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	device, err := a.OpenTUN(openCtx, args.Token)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.tunnel.replace(device); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.applied = plan
+	s.mu.Unlock()
+	a.Logger.Info("vpn routes updated", "component", "session", "local", len(plan.LocalSubnets), "tunnel", len(plan.TunnelSubnets))
 	return a.status(), nil
 }
 
@@ -228,7 +298,9 @@ func (a *Agent) disconnect() {
 
 func (s *session) setPhase(phase, lastError string) {
 	s.mu.Lock()
-	s.phase, s.lastError = phase, lastError
+	if s.phase != PhaseError && !s.revoked {
+		s.phase, s.lastError = phase, lastError
+	}
 	s.mu.Unlock()
 }
 
@@ -250,7 +322,7 @@ func (s *session) run(ctx context.Context, device interface{ DeviceID() string }
 	defer func() { s.cancel(); <-statusDone }()
 	controller, err := s.prepareController(ctx)
 	if err != nil {
-		s.setPhase(PhaseError, err.Error())
+		s.stopWithMessage("无法初始化 NAS 连接，请检查配对和本地配置")
 		return
 	}
 	if mobileDiscovery != nil {
@@ -278,6 +350,7 @@ func (s *session) run(ctx context.Context, device interface{ DeviceID() string }
 		controllerErr = controller.Run(ctx)
 		if controllerErr != nil && ctx.Err() == nil {
 			a.Logger.Warn("controller stopped", "error", controllerErr)
+			s.stopWithMessage("连接核心已停止，请重试")
 		}
 		s.cancel()
 		close(controllerDone)
@@ -286,8 +359,7 @@ func (s *session) run(ctx context.Context, device interface{ DeviceID() string }
 	defer s.persist(controller)
 	seed, err := a.nknSeed()
 	if err != nil {
-		s.setPhase(PhaseError, err.Error())
-		<-ctx.Done()
+		s.stopWithMessage("无法读取 NKN 凭据，请解锁手机后重试")
 		return
 	}
 	a.mu.Lock()
@@ -297,8 +369,7 @@ func (s *session) run(ctx context.Context, device interface{ DeviceID() string }
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		s.setPhase(PhaseNKN, "")
 		if a.OpenPlane == nil {
-			s.setPhase(PhaseError, "this core was built without NKN support")
-			<-ctx.Done()
+			s.stopWithMessage("当前核心不支持 NKN，请检查安装包")
 			return
 		}
 		plane, err := a.OpenPlane(ctx, seed, seedRPC)
@@ -317,7 +388,9 @@ func (s *session) run(ctx context.Context, device interface{ DeviceID() string }
 		}
 		if err := hub.Attach(plane.Signaling, plane.Relay, nil); err != nil {
 			_ = plane.Close()
-			s.setPhase(PhaseError, err.Error())
+			if ctx.Err() == nil {
+				s.stopWithMessage("无法启用 NKN 信令，请重试")
+			}
 			return
 		}
 		if bootstrap, ok := plane.Signaling.(interface {
@@ -358,14 +431,12 @@ func (s *session) prepareController(ctx context.Context) (*mesh.Controller, erro
 	controller.Config.RequireApproval = true
 	controller.Config.ClientDevice = true
 	controller.Config.SubnetGateway = s.profile.NASID
-	controller.Config.SubnetRoutes, err = a.loadSubnets(s.profile)
-	if err != nil {
-		return nil, err
-	}
+	controller.Config.SubnetRoutes = slices.Clone(s.configured)
 	controller.Device = identityDevice
 	controller.Membership = key
 	controller.CredentialOwner = s.profile.NASID
 	controller.CredentialAddress = s.profile.NASAddress
+	controller.RequestSubnetRoutes = true
 	controller.AcceptCredential = func(secret string) error {
 		if err := a.Secrets.WriteSecret(SecretJoinSecret, []byte(secret)); err != nil {
 			return err
@@ -444,7 +515,9 @@ func (s *session) runController(ctx context.Context, plane *Plane, controller *m
 	s.mu.Lock()
 	s.nknAddress = plane.Signaling.LocalAddress()
 	s.nknHealth = plane.Health
-	s.phase = PhaseWaiting
+	if s.phase != PhaseError && !s.revoked {
+		s.phase = PhaseWaiting
+	}
 	s.mu.Unlock()
 	s.agent.Logger.Info("connected to NKN", "component", "session", "nkn_address", redact(plane.Signaling.LocalAddress()))
 	var closeOnce sync.Once
@@ -554,6 +627,7 @@ func (s *session) networkChanged(ctx context.Context) {
 func (s *session) statusLoop(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	defer s.finishConnectionHistory()
 	var last Status
 	lastSent := time.Time{}
 	for {
@@ -569,10 +643,15 @@ func (s *session) statusLoop(ctx context.Context) {
 		}
 		// Byte counters change every second while traffic flows; send those
 		// at most every few seconds, and any state change at once.
-		changed := current.RecoveryRemaining != last.RecoveryRemaining || current.Phase != last.Phase || current.Path != last.Path || current.LastError != last.LastError ||
+		changed := current.ConnectionStep != last.ConnectionStep || current.RecoveryRemaining != last.RecoveryRemaining ||
+			current.Phase != last.Phase || current.Path != last.Path || current.LastError != last.LastError ||
 			current.Endpoint != last.Endpoint || current.NASVirtualIP != last.NASVirtualIP || current.NKNAddress != last.NKNAddress
 		if changed || time.Since(lastSent) >= 3*time.Second {
-			s.agent.emit("status", current)
+			s.statusMu.Lock()
+			if !s.terminal && ctx.Err() == nil {
+				s.agent.emit("status", current)
+			}
+			s.statusMu.Unlock()
 			last, lastSent = current, time.Now()
 		}
 	}
@@ -581,15 +660,18 @@ func (s *session) statusLoop(ctx context.Context) {
 // Publish the terminal status before the status worker stops. Otherwise the
 // Android foreground service could keep displaying its last countdown.
 func (s *session) stopAfterRecoveryTimeout() {
-	s.stopWithMessage("恢复超时，连接已停止；点连接重试")
+	s.stopWithMessage(recoveryTimeoutMessage)
 }
 func (s *session) stopWithMessage(message string) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if s.terminal {
+		return
+	}
+	s.terminal = true
 	s.setPhase(PhaseError, message)
+	s.finishConnectionHistory()
 	status := s.agent.status()
-	status.Connected = false
-	status.Phase = PhaseError
-	status.ConnectionPhase = "disconnected"
-	status.RecoveryRemaining = 0
 	s.agent.emit("status", status)
 	s.cancel()
 }

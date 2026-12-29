@@ -12,6 +12,7 @@ package diagnostics
 import (
 	"time"
 
+	"github.com/Viper-Boss/nknguard/pkg/discovery"
 	"github.com/Viper-Boss/nknguard/pkg/mesh"
 	"github.com/Viper-Boss/nknguard/pkg/nat"
 	"github.com/Viper-Boss/nknguard/pkg/nknclient"
@@ -21,19 +22,20 @@ import (
 // Status is the whole node, as `nknguard status` prints it and the local API
 // returns it.
 type Status struct {
-	Version           string    `json:"version"`
-	DeviceID          string    `json:"device_id"`
-	Device            string    `json:"device_name"`
-	NetworkID         string    `json:"network_id"`
-	VirtualIP         string    `json:"virtual_ip,omitempty"`
-	StartedAt         time.Time `json:"started_at"`
-	Uptime            string    `json:"uptime"`
-	OverlayCIDR       string    `json:"overlay_cidr"`
-	DHTEnabled        bool      `json:"dht_enabled"`
-	DHTFallbackActive bool      `json:"dht_fallback_active"`
-	DHTPeers          int       `json:"dht_peers"`
-	DHTRoutes         int       `json:"dht_routes"`
-	DHTLANPeers       *int      `json:"dht_lan_peers,omitempty"`
+	Version           string                   `json:"version"`
+	DeviceID          string                   `json:"device_id"`
+	Device            string                   `json:"device_name"`
+	NetworkID         string                   `json:"network_id"`
+	VirtualIP         string                   `json:"virtual_ip,omitempty"`
+	StartedAt         time.Time                `json:"started_at"`
+	Uptime            string                   `json:"uptime"`
+	OverlayCIDR       string                   `json:"overlay_cidr"`
+	DHTEnabled        bool                     `json:"dht_enabled"`
+	DHTFallbackActive bool                     `json:"dht_fallback_active"`
+	DHTPeers          int                      `json:"dht_peers"`
+	DHTRoutes         int                      `json:"dht_routes"`
+	DHTLANPeers       *int                     `json:"dht_lan_peers,omitempty"`
+	DHTLookup         *discovery.LookupSummary `json:"dht_lookup,omitempty"`
 
 	NKNAddress    string                     `json:"nkn_address,omitempty"`
 	NKNConnected  bool                       `json:"nkn_connected"`
@@ -45,7 +47,9 @@ type Status struct {
 
 	WireGuard wireguard.Status `json:"wireguard"`
 	Peers     []mesh.Snapshot  `json:"peers"`
-	Metrics   mesh.Metrics     `json:"metrics"`
+	// Local status only. Bundle exports omit the keys and human-readable text.
+	Connections map[string]Connection `json:"connections,omitempty"`
+	Metrics     mesh.Metrics          `json:"metrics"`
 }
 
 // Check is one line of `nknguard doctor`.

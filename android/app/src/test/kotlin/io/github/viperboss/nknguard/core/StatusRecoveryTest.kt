@@ -32,6 +32,15 @@ class StatusRecoveryTest {
         assertFalse(StatusRecovery.canPair(JSONObject()))
     }
 
+    @Test fun blockedCredentialsCannotTriggerOrdinaryPairing() {
+        val status = StatusRecovery.credentialsUnavailable("locked")
+        assertEquals("credentials_unavailable", status.getString("phase"))
+        assertFalse(status.getBoolean("connected"))
+        assertFalse(status.has("paired"))
+        assertFalse(StatusRecovery.canPair(status))
+        assertFalse(StatusRecovery.canPair(status.put("paired", false)))
+    }
+
     @Test fun authoritativeUnpairedOrRevokedStateOffersPairing() {
         assertTrue(StatusRecovery.canPair(JSONObject().put("paired", false).put("phase", "not_paired")))
         assertTrue(StatusRecovery.canPair(JSONObject().put("paired", true).put("revoked", true).put("phase", "revoked")))

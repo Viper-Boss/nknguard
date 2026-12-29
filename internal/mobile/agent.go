@@ -102,6 +102,7 @@ type Agent struct {
 	pairCancel    context.CancelFunc
 	pairDone      chan struct{}
 	session       *session
+	history       connectionHistory // guarded by mu, memory only
 }
 
 // Request is one command from the app.
@@ -264,6 +265,12 @@ func (a *Agent) handle(ctx context.Context, request Request) (any, error) {
 		return map[string]bool{"cancelled": true}, nil
 	case "prepare":
 		return a.prepare()
+	case "save_subnet_offer":
+		args, err := decode[saveOfferArgs](request.Args)
+		if err != nil {
+			return nil, err
+		}
+		return a.saveSubnetOffer(args)
 	case "subnets":
 		args, err := decode[struct {
 			Routes *string `json:"routes"`
@@ -272,14 +279,15 @@ func (a *Agent) handle(ctx context.Context, request Request) (any, error) {
 			return nil, err
 		}
 		return a.subnetSettings(args.Routes)
-	case "connect":
-		args, err := decode[struct {
-			Token string `json:"token"`
-		}](request.Args)
+	case "connect", "replace_tun":
+		args, err := decode[tunnelArgs](request.Args)
 		if err != nil {
 			return nil, err
 		}
-		return a.connect(ctx, args.Token)
+		if request.Cmd == "replace_tun" {
+			return a.replaceTUN(ctx, args)
+		}
+		return a.connect(ctx, args)
 	case "disconnect":
 		a.disconnect()
 		return map[string]bool{"disconnected": true}, nil
@@ -327,26 +335,6 @@ func (a *Agent) handle(ctx context.Context, request Request) (any, error) {
 		queryCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		return reporter.Status(queryCtx, args.Refresh), nil
-	case "usage_set":
-		args, err := decode[struct {
-			Enabled *bool `json:"enabled"`
-		}](request.Args)
-		if err != nil {
-			return nil, err
-		}
-		if args.Enabled == nil {
-			return nil, errors.New("enabled is required")
-		}
-		reporter, err := a.usageReporter()
-		if err != nil {
-			return nil, err
-		}
-		setCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := reporter.SetEnabled(*args.Enabled); err != nil {
-			return nil, err
-		}
-		return reporter.Status(setCtx, false), nil
 	default:
 		return nil, fmt.Errorf("unknown command %q", request.Cmd)
 	}
@@ -366,7 +354,7 @@ type networkArgs struct {
 	// Android 11+, so the app reports them.
 	LocalAddresses []string `json:"local_addresses,omitempty"`
 	// LocalPrefixes are the same network's addresses with their prefix
-	// lengths, used only to point out overlapping subnet routes.
+	// lengths. VpnService leaves matching subnets on the local network.
 	LocalPrefixes []string `json:"local_prefixes,omitempty"`
 	DNSServers    []string `json:"dns_servers,omitempty"`
 	STUNServers   []string `json:"stun_servers,omitempty"`
@@ -422,14 +410,14 @@ func (a *Agent) init(ctx context.Context, args initArgs) (any, error) {
 	return result, nil
 }
 
-// UsageStatsFile holds the statistics switch and last check-ins (no secrets).
+// UsageStatsFile holds the last check-ins (no secrets).
 const UsageStatsFile = "usage-stats.json"
 
 // startUsage starts the anonymous usage statistics once per core process. The
 // key is derived from the NKN seed, so it needs no secret of its own.
 func (a *Agent) startUsage(ctx context.Context, nknSeed []byte, seedRPC []string) {
 	a.usageOnce.Do(func() {
-		reporter := &usagestats.Reporter{DefaultEnabled: true, Logger: a.Logger}
+		reporter := &usagestats.Reporter{Logger: a.Logger}
 		if a.StateDir != "" {
 			reporter.Path = filepath.Join(a.StateDir, UsageStatsFile)
 		}
@@ -551,9 +539,13 @@ func (a *Agent) network(ctx context.Context, args networkArgs) (any, error) {
 	changed := a.applyNetwork(args)
 	a.mu.Lock()
 	current := a.session
+	local := a.localPrefixes
 	a.mu.Unlock()
-	if current != nil && changed {
-		current.networkChanged(ctx)
+	if current != nil {
+		if changed {
+			current.networkChanged(current.ctx)
+		}
+		return planRoutes(current.configured, local), nil
 	}
 	return map[string]bool{"ok": true}, nil
 }

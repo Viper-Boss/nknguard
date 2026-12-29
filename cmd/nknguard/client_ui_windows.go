@@ -111,8 +111,6 @@ type clientUI struct {
 	usageMonth   *walk.Label
 	usageQuarter *walk.Label
 	usageNote    *walk.Label
-	usageCheck   *walk.CheckBox
-	usageLoading bool
 
 	buttons []*flatButton
 }
@@ -357,14 +355,7 @@ func (u *clientUI) create() error {
 							usageColumn("90 天", &u.usageQuarter, walk.RGB(0x7a, 0x4d, 0xd8)),
 							ui.HSpacer{},
 						),
-						ui.CheckBox{
-							AssignTo:         &u.usageCheck,
-							Font:             font(10, false),
-							Text:             "参与匿名使用人数统计",
-							Enabled:          false,
-							OnCheckedChanged: u.onUsageToggled,
-						},
-						muted("开启时每天最多提交 3 个零手续费 NKN 链上订阅，公开一个独立派生的匿名公钥，\n不含设备名、配对、文件或流量信息。关闭后不再提交，已有订阅自然到期。"),
+						muted("本机自动参与统计，每天最多提交 3 个零手续费 NKN 链上订阅，公开一个独立派生的匿名公钥，\n不含设备名、配对、文件或流量信息。NKN 节点能看到连接 IP。"),
 						row(
 							ui.Label{Font: font(10, false), AssignTo: &u.usageNote, Text: "正在读取…", TextColor: colorMuted, EllipsisMode: ui.EllipsisEnd},
 							ui.HSpacer{},
@@ -847,10 +838,16 @@ func (u *clientUI) render(state map[string]any) {
 		title, short, tone = "已安全直连", "已直连", colorGood
 	case path == "nkn-relay":
 		title, short, tone = "已通过 NKN 中继", "已中继", colorGood
+	case stateText(state, "phase") == "error":
+		title, short, tone = stateText(state, "connection_label"), "需处理", colorWarn
+	case stateText(state, "phase") == "reconnecting":
+		title, short, tone = stateText(state, "connection_label"), "恢复中", colorWarn
+	case stateText(state, "phase") == "idle":
+		title, short = "已断开", "未连接"
 	default:
-		title, short, tone = connectionPhase(stateText(state, "phase")), "连接中", colorWarn
+		title, short, tone = orDefault(stateText(state, "connection_label"), "正在建立连接"), "连接中", colorWarn
 	}
-	u.animating = connecting || disconnecting || (connected && path != "direct-wg" && path != "nkn-relay")
+	u.animating = connecting || disconnecting || (connected && (short == "连接中" || short == "恢复中"))
 	setText(u.stateTitle, title)
 	u.statusDot.SetTextColor(tone)
 	if u.bannerState != short || u.bannerTone != tone {
@@ -860,7 +857,7 @@ func (u *clientUI) render(state map[string]any) {
 	message := stateText(state, "message")
 	// Launch and pairing progress must not mask the current observed path.
 	if connected && !disconnecting {
-		message = ""
+		message = stateText(state, "connection_hint")
 	}
 	if message == "" {
 		switch {
@@ -875,7 +872,11 @@ func (u *clientUI) render(state map[string]any) {
 		}
 	}
 	setText(u.stateCopy, message)
-	if connected {
+	if connected && stateText(state, "timing") != "" {
+		setText(u.pathLabel, stateText(state, "timing"))
+	} else if connected && (stateText(state, "phase") == "idle" || stateText(state, "phase") == "error") {
+		setText(u.pathLabel, "未建立链路")
+	} else if connected {
 		setText(u.pathLabel, "链路 · "+pathText(path))
 	} else {
 		setText(u.pathLabel, "尚未连接")
@@ -940,19 +941,6 @@ func (u *clientUI) render(state map[string]any) {
 
 func orDash(value string) string { return orDefault(value, "—") }
 
-func connectionPhase(phase string) string {
-	switch phase {
-	case "cached":
-		return "检查上次链路，同时获取最新信标"
-	case "probing":
-		return "正在探测 WireGuard 直连"
-	case "relay":
-		return "直连受阻，正在连接 NKN 中继"
-	default:
-		return "正在获取信标并验证 NAS 链路"
-	}
-}
-
 func nasWebURL(value string) (string, error) {
 	address, err := netip.ParseAddr(value)
 	if err != nil || !address.IsGlobalUnicast() || address.IsLoopback() {
@@ -990,7 +978,7 @@ func (u *clientUI) exportDiagnostics() {
 				u.keepError(err)
 				return
 			}
-			_ = u.tray.ShowInfo("诊断已导出", "诊断包含网络地址，分享前请检查；不包含配对私钥。")
+			_ = u.tray.ShowInfo("脱敏诊断已导出", "包含连接阶段、耗时和错误统计，已移除地址、设备标识和原始日志。")
 			openURL(filepath.Dir(path))
 		})
 	}()
@@ -1016,26 +1004,6 @@ func (u *clientUI) refreshUsage(force bool) {
 	u.mw.Synchronize(func() { u.renderUsage(status) })
 }
 
-func (u *clientUI) onUsageToggled() {
-	if u.usageLoading || u.w.usage == nil {
-		return
-	}
-	enabled := u.usageCheck.Checked()
-	u.usageCheck.SetEnabled(false)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		err := u.w.usage.SetEnabled(enabled)
-		status := u.w.usage.Status(ctx, false)
-		u.mw.Synchronize(func() {
-			u.renderUsage(status)
-			if err != nil {
-				setText(u.usageNote, "操作失败："+err.Error())
-			}
-		})
-	}()
-}
-
 func (u *clientUI) renderUsage(status usagestats.Status) {
 	count := func(value *int) string {
 		if value == nil {
@@ -1046,14 +1014,10 @@ func (u *clientUI) renderUsage(status usagestats.Status) {
 	setText(u.usageDay, count(status.Counts.Day))
 	setText(u.usageMonth, count(status.Counts.Month))
 	setText(u.usageQuarter, count(status.Counts.Quarter))
-	u.usageLoading = true
-	u.usageCheck.SetChecked(status.Enabled)
-	u.usageLoading = false
-	u.usageCheck.SetEnabled(true)
 	var note string
 	switch {
 	case !status.Enabled:
-		note = "本机未参与统计，人数仍可查看。"
+		note = "本机统计服务暂不可用。"
 	case !status.LastCheckIn.IsZero():
 		note = "本机已参与统计 · 上次签到 " + status.LastCheckIn.Local().Format("2006-01-02 15:04")
 	default:

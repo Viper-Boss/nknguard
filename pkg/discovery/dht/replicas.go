@@ -146,25 +146,36 @@ func (b *Backend) Lookup(ctx context.Context, _ string) ([]discovery.PeerRecord,
 	defer cancel()
 	var mu sync.Mutex
 	best := map[string]discovery.PeerRecord{}
-	add := func(r discovery.PeerRecord, err error) {
+	sources := map[peer.ID]bool{}
+	via := map[string]peer.ID{}
+	add := func(id peer.ID, r discovery.PeerRecord, err error) {
 		if err != nil || r.DeviceID == "" {
 			return
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if old, ok := best[r.DeviceID]; !ok || old.Sequence < r.Sequence {
+		if id != "" {
+			sources[id] = true
+		}
+		if old, ok := best[r.DeviceID]; !ok || old.Sequence < r.Sequence || (old.Sequence == r.Sequence && id == "") {
 			best[r.DeviceID] = r
+			via[r.DeviceID] = id
 		}
 	}
 	var group sync.WaitGroup
-	for _, id := range b.neighbors() {
-		group.Go(func() { add(b.fetch(ctx, peer.AddrInfo{ID: id})) })
+	neighbors := b.neighbors()
+	for _, id := range neighbors {
+		group.Go(func() {
+			record, err := b.fetch(ctx, peer.AddrInfo{ID: id})
+			add("", record, err)
+		})
 		if b.opts.RecordAllowed != nil {
 			group.Go(func() {
 				records, _ := b.ask(ctx, id, nil)
 				for _, data := range records {
 					if len(data) > 0 {
-						add(b.decodeReplica(data))
+						record, err := b.decodeReplica(data)
+						add(id, record, err)
 					}
 				}
 			})
@@ -172,8 +183,26 @@ func (b *Backend) Lookup(ctx context.Context, _ string) ([]discovery.PeerRecord,
 	}
 	group.Wait()
 	out := make([]discovery.PeerRecord, 0, len(best))
+	summary := discovery.LookupSummary{At: time.Now().UTC(), Asked: len(neighbors), Shared: len(sources)}
 	for _, r := range best {
 		out = append(out, r)
+		if via[r.DeviceID] == "" {
+			summary.Direct++
+		} else {
+			summary.Replicas++
+		}
 	}
+	b.mu.Lock()
+	b.lastLookup = summary
+	b.mu.Unlock()
 	return out, nil
+}
+
+func (b *Backend) LookupSummary() discovery.LookupSummary {
+	connected := b.BootstrapNeighborCount()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	s := b.lastLookup
+	s.Bootstrap, s.Hints = connected, len(b.publicHints)
+	return s
 }

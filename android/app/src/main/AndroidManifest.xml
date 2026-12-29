@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -50,6 +51,17 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- Only enabled after the user grants automatic connection for the
+             selected NAS. Device keys require the first unlock. -->
+        <receiver
+            android:name=".vpn.BootReceiver"
+            android:enabled="false"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".vpn.NkgVpnService"
             android:exported="false"
@@ -58,9 +70,11 @@
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
+            <!-- The app must be able to stop on user disconnect and timeout. -->
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Private WireGuard tunnel to the user's own NAS, started only when the user taps Connect" />
+                android:value="Private WireGuard tunnel to the user's own NAS, started manually or by explicit opt-in after boot or app launch" />
         </service>
     </application>
 </manifest>

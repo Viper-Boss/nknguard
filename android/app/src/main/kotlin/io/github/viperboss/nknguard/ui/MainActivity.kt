@@ -32,6 +32,7 @@ import io.github.viperboss.nknguard.NkgApp
 import io.github.viperboss.nknguard.core.NetworkInfo
 import io.github.viperboss.nknguard.core.StatusRecovery
 import io.github.viperboss.nknguard.vpn.NkgVpnService
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.OffsetDateTime
 
@@ -45,6 +46,7 @@ class MainActivity : Activity(), NkgApp.Listener {
     private lateinit var statusTitle: TextView
     private lateinit var statusHint: TextView
     private lateinit var connectButton: Button
+    private lateinit var resetCredentialsButton: Button
     private lateinit var retryButton: Button
     private lateinit var pairCard: LinearLayout
     private lateinit var pairTitle: TextView
@@ -57,13 +59,20 @@ class MainActivity : Activity(), NkgApp.Listener {
     private lateinit var forgetButton: Button
     private lateinit var usageCounts: TextView
     private lateinit var usageNote: TextView
-    private lateinit var usageSwitch: Switch
-    private var usageUpdating = false
+    private lateinit var automaticSwitch: Switch
+    private lateinit var automaticNote: TextView
+    private var renderingAutomatic = false
+    private var permissionSlot: String? = null
     private lateinit var nasCards: LinearLayout
     private lateinit var connectionScene: ConnectionSceneView
     private lateinit var natGauge: NatGaugeView
     private lateinit var nasHeading: TextView
     private lateinit var accessLine: TextView
+    private lateinit var routeLine: TextView
+    private lateinit var timeline: LinearLayout
+    private lateinit var timelineTitle: TextView
+    private lateinit var timelineBody: LinearLayout
+    private var timelineStamp = ""
     private var nasListStamp = ""
 
     private var status = JSONObject()
@@ -83,9 +92,14 @@ class MainActivity : Activity(), NkgApp.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        app.warmUp()
         palette = Palette(resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
 		updateActions = UpdateActions(this, app) { text -> updateMessage.text = text }
         setContentView(buildLayout())
+        if (savedInstanceState == null && intent.data == null && intent.action == Intent.ACTION_MAIN &&
+            intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            main.post { if (!isFinishing && !isDestroyed) app.automatic.request() }
+        }
         handleIntent(intent)
     }
 
@@ -100,10 +114,7 @@ class MainActivity : Activity(), NkgApp.Listener {
         status = app.status
         pairing = app.pairStatus?.takeIf { it.optString("stage") in setOf("connecting", "waiting") }
         render()
-        background {
-            app.ensureCore()
-            app.refreshStatus()
-        }
+        background { app.refreshStatus() }
         refreshUsage(force = false)
         main.post(ticker)
     }
@@ -158,12 +169,29 @@ class MainActivity : Activity(), NkgApp.Listener {
 
     private fun onConnectClicked() {
         when (val action = primaryAction()) {
-            Text.PrimaryAction.Restart -> background { app.ensureCore(); app.refreshStatus() }
+            Text.PrimaryAction.Restart, Text.PrimaryAction.RetryCredentials -> background { app.refreshStatus() }
             Text.PrimaryAction.Disconnect -> NkgVpnService.disconnect(this)
             Text.PrimaryAction.Pair, Text.PrimaryAction.PairAgain -> showPairingOptions(action)
             Text.PrimaryAction.Connect -> requestVpnConnection()
             Text.PrimaryAction.Starting, Text.PrimaryAction.WaitingForApproval -> Unit
         }
+    }
+
+    private fun confirmCredentialRecovery() {
+        val entry = app.nasRegistry.active()
+        AlertDialog.Builder(this)
+            .setTitle("重新配对 ${entry.name}？")
+            .setMessage("会先重试读取。如果仍失败，手机会保留旧加密文件并生成新身份。你需要在 NAS 上重新批准这台手机。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("继续") { _, _ ->
+                background {
+                    app.recoverCredentials(entry.id)
+                    main.post {
+                        if (!isFinishing && !isDestroyed && app.nasRegistry.active().id == entry.id &&
+                            StatusRecovery.canPair(app.status)) showPairingOptions(Text.PrimaryAction.PairAgain)
+                    }
+                }
+            }.show()
     }
 
     private fun showPairingOptions(action: Text.PrimaryAction) {
@@ -179,18 +207,75 @@ class MainActivity : Activity(), NkgApp.Listener {
 
     private fun requestVpnConnection() {
         requestNotifications()
-        val consent = VpnService.prepare(this)
-        if (consent != null) {
-            startActivityForResult(consent, REQUEST_VPN)
-        } else {
-            startVpn()
+        permissionSlot = app.nasRegistry.active().id
+        try {
+            val consent = VpnService.prepare(this)
+            if (consent != null) startActivityForResult(consent, REQUEST_VPN)
+            else startVpn()
+        } catch (_: RuntimeException) {
+            permissionSlot = null
+            toast("系统未允许建立 VPN，请检查 VPN 授权或设备管理策略。")
         }
     }
 
     private fun startVpn() {
+        val slot = permissionSlot
+        permissionSlot = null
+        if (slot != app.nasRegistry.active().id || app.profileBusy ||
+            !app.status.optBoolean("paired") || app.status.optBoolean("revoked")) {
+            toast("NAS 配置已变化，请重新点击连接")
+            return
+        }
         status = JSONObject(status.toString()).put("phase", "connecting").put("connected", true)
         render()
-        NkgVpnService.connect(this)
+        try {
+            NkgVpnService.connect(this)
+        } catch (_: RuntimeException) {
+            status = app.status
+            render()
+            toast("VPN 启动被系统限制，请检查权限后重试。")
+        }
+    }
+
+    private fun toggleAutomatic(checked: Boolean) {
+        val automatic = app.automatic
+        if (renderingAutomatic || checked == automatic.enabled) return
+        if (!checked) {
+            automatic.disable()
+            renderAutomatic()
+            return
+        }
+        // Keep the switch off until the user confirms a specific pairing.
+        renderAutomatic()
+        val target = automatic.currentTarget() ?: return toast("请先完成配对并确认这台 NAS 可用。")
+        val name = app.nasRegistry.active().name
+        AlertDialog.Builder(this)
+            .setTitle("自动连接 $name？")
+            .setMessage("手机开机首次解锁后，或从桌面冷启动应用时，尝试连接这台 NAS。可能使用移动流量。\n\n连接或恢复超时后停止。手动断开、切换 NAS 或撤销授权会关闭此设置。部分系统还需允许应用自启动。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton(if (app.status.optBoolean("connected")) "开启" else "开启并连接") { _, _ ->
+                val error = automatic.enable(target)
+                renderAutomatic()
+                toast(error ?: automatic.notice.ifBlank { "已为 $name 开启自动连接" })
+            }.show()
+    }
+
+    private fun renderAutomatic() {
+        val enabled = app.automatic.enabled
+        val paired = status.optBoolean("paired") && !status.optBoolean("revoked") &&
+            status.optString("phase") !in setOf("credentials_unavailable", "core_unavailable")
+        renderingAutomatic = true
+        automaticSwitch.isChecked = enabled
+        renderingAutomatic = false
+        automaticSwitch.isEnabled = !busy && (enabled || (paired && pairing == null))
+        val alert = app.automatic.notice.takeIf { enabled }.orEmpty()
+        automaticNote.setTextColor(if (alert.isBlank()) palette.muted else palette.pending)
+        automaticNote.text = when {
+            alert.isNotBlank() -> alert
+            enabled -> "${app.nasRegistry.active().name}  ·  开机首次解锁或从桌面冷启动后尝试连接。手动断开会关闭此设置。"
+            !paired -> "请先配对 NAS，并手动连接一次完成 VPN 授权。"
+            else -> "默认关闭。开启后仅连接当前 NAS，可能使用移动流量。"
+        }
     }
 
     private fun requestNotifications() {
@@ -232,7 +317,10 @@ class MainActivity : Activity(), NkgApp.Listener {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
-            REQUEST_VPN -> if (resultCode == RESULT_OK) startVpn() else toast("需要允许 VPN 连接才能访问 NAS")
+            REQUEST_VPN -> if (resultCode == RESULT_OK) startVpn() else {
+                permissionSlot = null
+                toast("需要允许 VPN 连接才能访问 NAS")
+            }
             REQUEST_SCAN -> data?.getStringExtra(ScanActivity.EXTRA_TEXT)?.let { startPairing(it) }
 			UpdateActions.PICK_APK -> if (resultCode == RESULT_OK) data?.data?.let { updateActions.importApk(it) }
         }
@@ -305,6 +393,7 @@ class MainActivity : Activity(), NkgApp.Listener {
 
     /** Reads the counts on a thread of its own: a slow NKN node must not hold up the worker. */
     private fun refreshUsage(force: Boolean) {
+        if (!force && app.status.optString("phase") == "credentials_unavailable") return
         Thread {
             try {
                 app.ensureCore()
@@ -316,45 +405,16 @@ class MainActivity : Activity(), NkgApp.Listener {
         }.apply { isDaemon = true }.start()
     }
 
-    private fun onUsageSwitched(enabled: Boolean) {
-        if (usageUpdating) return
-        usageSwitch.isEnabled = false
-        Thread {
-            try {
-                app.ensureCore()
-                val result = app.core.call("usage_set", JSONObject().put("enabled", enabled), timeoutMillis = 35_000)
-                main.post {
-                    renderUsage(result)
-                    toast(if (enabled) "已开启匿名统计" else "已关闭，不再提交统计")
-                }
-            } catch (error: Exception) {
-                main.post {
-                    setUsageSwitch(!enabled)
-                    toast(error.message ?: error.toString())
-                }
-            }
-        }.apply { isDaemon = true }.start()
-    }
-
-    private fun setUsageSwitch(checked: Boolean) {
-        usageUpdating = true
-        usageSwitch.isChecked = checked
-        usageUpdating = false
-        usageSwitch.isEnabled = true
-    }
-
     private fun renderUsage(result: JSONObject) {
         if (!::usageCounts.isInitialized) return
         val counts = result.optJSONObject("counts") ?: JSONObject()
         fun count(key: String) = if (!counts.has(key) || counts.isNull(key)) "—" else counts.optLong(key).toString()
         usageCounts.text = "24 小时  ${count("day")}     30 天  ${count("month")}     90 天  ${count("quarter")}"
-        val enabled = result.optBoolean("enabled")
-        setUsageSwitch(enabled)
         val lastCheckIn = result.optString("last_check_in")
         usageNote.text = buildString {
             append(
                 when {
-                    !enabled -> "本机未参与统计，人数仍可查看。"
+                    !result.optBoolean("enabled") -> "本机统计服务暂不可用。"
                     lastCheckIn.isNotEmpty() && !lastCheckIn.startsWith("0001-") -> "本机已参与统计 · 上次签到 " + lastCheckIn.take(16).replace('T', ' ')
                     else -> "本机已参与统计 · 等待首次签到"
                 },
@@ -401,11 +461,21 @@ class MainActivity : Activity(), NkgApp.Listener {
         )
         nasHeading.text = app.nasRegistry.active().name
         val virtualIP = status.optString("nas_virtual_ip").ifBlank { app.nasRegistry.active().virtualIP }
-        accessLine.text = if (virtualIP.isBlank()) "配对后显示你的 NAS 访问地址" else "飞牛访问地址  $virtualIP:5666  ⧉"
+        accessLine.visibility = if (virtualIP.isNotBlank() && paired && !revoked) View.VISIBLE else View.GONE
+        accessLine.text = "飞牛访问地址  $virtualIP:5666  ·  复制"
         accessLine.setOnClickListener { if (virtualIP.isNotBlank()) copy("NAS 访问地址", "$virtualIP:5666") }
+        val summary = Text.routeSummary(status)
+        routeLine.visibility = if (summary.isNotEmpty() && paired && !revoked) View.VISIBLE else View.GONE
+        routeLine.text = "$summary  ›"
+        renderTimeline(connected)
         renderNasCards()
+        renderAutomatic()
 
-        deviceLine.text = app.info.optString("device_id").let { if (it.isEmpty()) "正在启动核心…" else "本机设备 ID：$it" }
+        deviceLine.text = when {
+            phase == "credentials_unavailable" -> "等待读取本机身份"
+            app.info.optString("device_id").isEmpty() -> "正在启动核心…"
+            else -> "本机设备 ID：${app.info.optString("device_id")}"
+        }
         val action = primaryAction()
         statusTitle.text = when {
             action == Text.PrimaryAction.Starting -> "正在启动客户端…"
@@ -419,12 +489,12 @@ class MainActivity : Activity(), NkgApp.Listener {
         val hint = if (action == Text.PrimaryAction.PairAgain) {
             "请在这台 NAS 的「配对与授权」中生成新二维码，再点下方按钮扫码或粘贴配对链接。"
         } else Text.phaseHint(status)
-        statusHint.text = listOf(hint, if (phase in setOf("waiting", "error", "connecting_nkn", "core_unavailable")) error else "")
+        statusHint.text = listOf(hint, if (phase in setOf("error", "core_unavailable", "credentials_unavailable")) error else "")
             .filter { it.isNotEmpty() }.joinToString("\n")
         (statusDot.background as GradientDrawable).setColor(
             when {
                 Text.isOnline(status) -> palette.good
-                revoked || phase == "error" -> palette.bad
+                revoked || phase == "error" || phase == "credentials_unavailable" -> palette.bad
                 connected -> palette.pending
                 else -> palette.idle
             },
@@ -433,6 +503,8 @@ class MainActivity : Activity(), NkgApp.Listener {
         connectButton.text = action.label
         style(connectButton, primary = !connected)
         connectButton.isEnabled = !busy && action.actionable
+        resetCredentialsButton.visibility = if (action == Text.PrimaryAction.RetryCredentials) View.VISIBLE else View.GONE
+        resetCredentialsButton.isEnabled = !busy
         retryButton.visibility = if (connected && !revoked && status.optString("phase") != "direct") View.VISIBLE else View.GONE
         retryButton.isEnabled = !busy && !status.optBoolean("direct_attempting")
         retryButton.text = if (status.optBoolean("direct_attempting")) "正在尝试直连…" else "重试直连"
@@ -451,7 +523,8 @@ class MainActivity : Activity(), NkgApp.Listener {
     private fun renderNasCards() {
         val devices = app.nasRegistry.list()
         val active = app.nasRegistry.active().id
-        val stamp = devices.toString() + active + busy + (pairing != null)
+        val needsRetry = status.optString("phase") == "credentials_unavailable"
+        val stamp = devices.toString() + active + busy + (pairing != null) + needsRetry + status.optBoolean("paired")
         if (stamp == nasListStamp) return
         nasListStamp = stamp
         nasCards.removeAllViews()
@@ -482,7 +555,11 @@ class MainActivity : Activity(), NkgApp.Listener {
             })
             item.addView(line)
             item.addView(TextView(this).apply {
-                text = (if (entry.id == active) "当前设备" else "点按切换") + "  ·  " + entry.virtualIP.ifBlank { if (entry.nasId.isBlank()) "等待配对" else "已配对" }
+                text = (if (entry.id == active) "当前设备" else "点按切换") + "  ·  " + when {
+                    entry.id == active && needsRetry -> "等待读取凭据"
+                    entry.id == active && status.has("paired") && !status.optBoolean("paired") -> "等待配对"
+                    else -> entry.virtualIP.ifBlank { if (entry.nasId.isBlank()) "等待配对" else "已保存" }
+                }
                 textSize = 12f
                 setTextColor(if (entry.id == active) palette.accent else palette.muted)
                 setPadding(0, dp(8), 0, 0)
@@ -519,11 +596,104 @@ class MainActivity : Activity(), NkgApp.Listener {
         return (0 until values.length()).joinToString("\n") { values.getString(it) }
     }
 
+    private fun renderTimeline(connected: Boolean) {
+        val events = status.optJSONArray("connection_events")
+        if (events == null || events.length() == 0) {
+            timeline.visibility = View.GONE
+            timelineBody.visibility = View.GONE
+            return
+        }
+        timeline.visibility = View.VISIBLE
+        val ms = status.optLong("first_handshake_ms", -1)
+        val title = if (connected) "连接记录" else "上次连接"
+        val detail = if (ms >= 0) "首次握手约 " + Text.elapsed(ms) else "尚无握手"
+        val open = timelineBody.visibility == View.VISIBLE
+        timelineTitle.text = "$title  ·  $detail   " + if (open) "⌃" else "⌄"
+        if (!open || timelineStamp == events.toString()) return
+        timelineStamp = events.toString()
+        timelineBody.removeAllViews()
+        for (i in 0 until events.length()) {
+            val event = events.getJSONObject(i)
+            val latest = i == events.length() - 1
+            val line = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(9), 0, dp(3))
+            }
+            line.addView(TextView(this).apply {
+                text = "●   " + event.getString("label")
+                textSize = 14f
+                setTextColor(if (latest) palette.accent else palette.muted)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            line.addView(TextView(this).apply {
+                text = if (event.optString("step") == "starting") "开始" else "+" + Text.elapsed(event.optLong("elapsed_ms"))
+                setTextColor(palette.muted)
+                textSize = 12f
+            })
+            timelineBody.addView(line)
+        }
+    }
+
+    private fun reviewSubnets(id: String) {
+        val snapshot = status
+        val offered = snapshot.optJSONObject("subnet_offer")?.optJSONArray("routes")
+        val previous = snapshot.optJSONArray("subnet_routes") ?: JSONArray()
+        val details = buildString {
+            append("本地优先\n").append(lines(snapshot, "local_subnets").ifBlank { "无" })
+            append("\n\n经 NAS 隧道\n").append(lines(snapshot, "tunnel_subnets").ifBlank { "无" })
+            if (snapshot.optBoolean("route_change_pending")) {
+                append("\n\n下次连接\n").append(lines(snapshot, "subnet_routes").ifBlank { "关闭子网" })
+            }
+            append("\n\n")
+            append(when {
+                offered == null -> "本次尚未收到 NAS 授权建议。可断开后手动填写。"
+                offered.length() == 0 -> "本次连接时 NAS 未授权子网。可清空本机保存的范围。"
+                else -> "本次连接时 NAS 提供了 ${offered.length()} 个网段，可选择需要的范围。"
+            })
+        }
+        val core = app.core
+        val dialog = AlertDialog.Builder(this).setTitle("子网路由").setMessage(details).setNegativeButton("关闭", null)
+        if (offered != null && (offered.length() > 0 || previous.length() > 0)) {
+            val choices = Array(offered.length()) { offered.getString(it) }
+            val checked = BooleanArray(choices.size) { i -> (0 until previous.length()).any { previous.getString(it) == choices[i] } }
+            fun confirm() {
+                val selection = choices.filterIndexed { i, _ -> checked[i] }
+                val old = lines(snapshot, "subnet_routes").ifBlank { "无" }
+                val next = selection.joinToString("\n").ifBlank { "关闭子网" }
+                AlertDialog.Builder(this).setTitle("替换这台 NAS 的子网设置？")
+                    .setMessage("已保存\n$old\n\n下次连接\n$next\n\n本次连接保持不变。同网段优先本地，离开时自动恢复隧道。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确认保存") { _, _ ->
+                        background {
+                            check(!app.profileBusy && app.core === core && app.nasRegistry.active().id == id) { "NAS 已切换，请重新查看" }
+                            core.call("save_subnet_offer", JSONObject()
+                                .put("nas_id", snapshot.getString("nas_id")).put("offered", offered)
+                                .put("previous", previous).put("selected", JSONArray(selection)))
+                            app.refreshStatus()
+                            main.post { toast("已保存，下次连接生效") }
+                        }
+                    }.show()
+            }
+            dialog.setPositiveButton(if (choices.isEmpty()) "清空配置" else "选择网段") { _, _ ->
+                if (choices.isEmpty()) confirm()
+                else AlertDialog.Builder(this).setTitle("选择要访问的网段")
+                    .setMultiChoiceItems(choices, checked) { _, i, value -> checked[i] = value }
+                    .setNegativeButton("取消", null).setPositiveButton("下一步") { _, _ -> confirm() }.show()
+            }
+        }
+        dialog.show()
+    }
+
     private fun editSubnets(id: String) {
+        if (status.optBoolean("connected")) {
+            reviewSubnets(id)
+            return
+        }
         background {
             app.ensureCore()
-            app.core.call("network", NetworkInfo.describe(this))
-            val current = app.core.call("subnets")
+            val core = app.core
+            if (app.profileBusy || id != app.nasRegistry.active().id) return@background
+            core.call("network", NetworkInfo.describe(this))
+            val current = core.call("subnets")
             val routes = current.optJSONArray("routes")
             val conflicts = lines(current, "conflicts")
             val value = if (routes == null) "" else (0 until routes.length()).joinToString("\n") { routes.getString(it) }
@@ -535,13 +705,16 @@ class MainActivity : Activity(), NkgApp.Listener {
                 }
                 AlertDialog.Builder(this)
                     .setTitle("子网路由")
-                    .setMessage("输入 NAS 允许这台手机访问的网段，每行一条。断开后修改，留空即关闭。" + if (conflicts.isEmpty()) "" else "\n\n$conflicts")
+                    .setMessage("可粘贴 NAS 授权的网段，每行一条。与本地网段相同时优先本地，离开后自动走隧道。单台远程设备可用 /32。留空关闭。" + if (conflicts.isEmpty()) "" else "\n\n$conflicts")
                     .setView(input)
                     .setNegativeButton("取消", null)
                     .setPositiveButton("保存") { _, _ ->
                         if (app.nasRegistry.active().id != id) return@setPositiveButton
+                        val text = input.text.toString()
                         background {
-                            val saved = app.core.call("subnets", JSONObject().put("routes", input.text.toString()))
+                            check(!app.profileBusy && core === app.core && id == app.nasRegistry.active().id) { "已切换 NAS，请重新设置" }
+                            val saved = core.call("subnets", JSONObject().put("routes", text))
+                            app.refreshStatus()
                             val overlaps = lines(saved, "conflicts")
                             main.post {
                                 if (overlaps.isEmpty()) toast("已保存，连接后生效")
@@ -612,12 +785,11 @@ class MainActivity : Activity(), NkgApp.Listener {
         row("NAS 设备 ID", status.optString("nas_id"))
         if (connected) {
             row("隧道接管网段", status.optString("route_cidr"))
-            status.optJSONArray("subnet_routes")?.let { routes ->
-                if (routes.length() > 0) row("局域网子网", (0 until routes.length()).joinToString("、") { routes.getString(it) })
-            }
-            row("允许访问范围", status.optString("allowed_cidr").ifEmpty { "等待 NAS 验证信息" })
+            row("隧道子网", lines(status, "tunnel_subnets"))
+            row("本地优先 · 离开后自动恢复", lines(status, "local_subnets"))
+            row("NAS 虚拟地址范围", status.optString("allowed_cidr").ifEmpty { "等待 NAS 验证信息" })
         }
-        row("连接用途", "仅连接已授权 NAS；不提供互联网出口、不接管普通上网。")
+        row("连接用途", "仅连接 NAS 和你选择的授权子网，普通上网保持原路由。")
         if (connected && status.optString("phase") != "direct") {
             val retryAt = runCatching { OffsetDateTime.parse(status.optString("next_direct_retry")).toInstant().toEpochMilli() }.getOrDefault(0)
             val seconds = maxOf(0, (retryAt - System.currentTimeMillis()) / 1000)
@@ -684,7 +856,7 @@ class MainActivity : Activity(), NkgApp.Listener {
         }
         card.addView(nasHeading)
         connectionScene = ConnectionSceneView(this)
-        card.addView(connectionScene, LinearLayout.LayoutParams(-1, dp(160)))
+        card.addView(connectionScene, LinearLayout.LayoutParams(-1, dp(132)))
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -708,13 +880,44 @@ class MainActivity : Activity(), NkgApp.Listener {
         card.addView(statusHint)
         connectButton = button("正在启动…") { onConnectClicked() }.also { it.isEnabled = false }
         card.addView(connectButton, spaced())
+        resetCredentialsButton = button("保留旧凭据并重新配对") { confirmCredentialRecovery() }.also {
+            style(it, primary = false)
+            it.visibility = View.GONE
+        }
+        card.addView(resetCredentialsButton, spaced())
         accessLine = TextView(this).apply {
             textSize = 13f
             setTextColor(palette.accent)
             setPadding(0, dp(14), 0, dp(2))
         }
         card.addView(accessLine)
+        routeLine = TextView(this).apply {
+            setTextColor(palette.accent)
+            textSize = 14f
+            setPadding(0, dp(14), 0, dp(10))
+            setOnClickListener { if (!app.profileBusy) editSubnets(app.nasRegistry.active().id) }
+        }
+        card.addView(routeLine)
         column.addView(card, spaced())
+
+        timeline = card().apply { visibility = View.GONE }
+        timelineTitle = TextView(this).apply {
+            setTextColor(palette.text)
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = 14f
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        timelineBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        timeline.addView(timelineTitle)
+        timeline.addView(timelineBody)
+        timeline.setOnClickListener {
+            timelineBody.visibility = if (timelineBody.visibility == View.GONE) View.VISIBLE else View.GONE
+            renderTimeline(status.optBoolean("connected"))
+        }
+        column.addView(timeline, spaced())
 
         retryButton = button("重试直连") {
             background {
@@ -816,6 +1019,24 @@ class MainActivity : Activity(), NkgApp.Listener {
         rows.visibility = View.GONE
         column.addView(detailCard, spaced())
 
+        val automaticCard = card()
+        automaticSwitch = Switch(this).apply {
+            text = "启动时自动连接"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+            minHeight = dp(48)
+            setOnCheckedChangeListener { _, checked -> toggleAutomatic(checked) }
+        }
+        automaticNote = TextView(this).apply {
+            textSize = 13f
+            setTextColor(palette.muted)
+            setPadding(0, dp(3), 0, dp(4))
+        }
+        automaticCard.addView(automaticSwitch, LinearLayout.LayoutParams(-1, -2))
+        automaticCard.addView(automaticNote)
+        column.addView(automaticCard, spaced())
+
         val usageCard = card()
         usageCard.addView(TextView(this).apply {
             text = "NKNGuard 使用人数"
@@ -843,17 +1064,8 @@ class MainActivity : Activity(), NkgApp.Listener {
             setTextColor(palette.muted)
         }
         usageCard.addView(usageNote)
-        usageSwitch = Switch(this).apply {
-            text = "参与匿名使用人数统计"
-            textSize = 14f
-            setTextColor(palette.text)
-            isEnabled = false
-            setPadding(0, dp(10), 0, 0)
-            setOnCheckedChangeListener { _, checked -> onUsageSwitched(checked) }
-        }
-        usageCard.addView(usageSwitch)
         usageCard.addView(TextView(this).apply {
-            text = "开启时每天最多提交 3 个零手续费 NKN 链上订阅，公开一个独立派生的匿名公钥，不含设备名、配对、文件或流量信息。关闭后不再提交，已有订阅自然到期。点按人数可刷新。"
+            text = "本机自动参与统计，每天最多提交 3 个零手续费 NKN 链上订阅，公开一个独立派生的匿名公钥，不含设备名、配对、文件或流量信息。NKN 节点能看到连接 IP。点按人数可刷新。"
             textSize = 11f
             setTextColor(palette.muted)
             setPadding(0, dp(6), 0, 0)

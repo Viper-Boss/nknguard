@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,21 +59,7 @@ func (d *Daemon) ServeAPI(ctx context.Context) (io.Closer, error) {
 		writeJSON(w, map[string]bool{"ok": true})
 		go d.Stop()
 	})
-	mux.HandleFunc("GET /v1/diagnostics", func(w http.ResponseWriter, r *http.Request) {
-		var buffer bytes.Buffer
-		err := diagnostics.WriteBundle(&buffer, diagnostics.BundleInput{
-			Status: d.Status(r.Context()),
-			Report: Doctor(r.Context(), d.Config),
-			Config: d.Config.Render(),
-			Logs:   d.Logs.Lines(),
-		})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/gzip")
-		_, _ = w.Write(buffer.Bytes())
-	})
+	mux.HandleFunc("GET /v1/diagnostics", d.diagnosticsDownload)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = server.Serve(listener) }()
 	go func() {
@@ -181,6 +166,11 @@ func (c *Client) Diagnostics(w io.Writer) error {
 		return err
 	}
 	defer response.Body.Close()
+	// A previous daemon may still be running during a client upgrade. Never
+	// pass its legacy raw configuration and logs to a "redacted" download.
+	if response.Header.Get("X-NKNGuard-Diagnostics") != "summary-v1" {
+		return errLegacyDiagnostics
+	}
 	_, err = io.Copy(w, response.Body)
 	return err
 }

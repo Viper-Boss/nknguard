@@ -3,6 +3,8 @@ package mobile
 import (
 	"bufio"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -90,5 +92,33 @@ func TestFDReceiverTimesOut(t *testing.T) {
 	defer cancel()
 	if _, err := receiver.Receive(ctx, "never"); err == nil {
 		t.Fatal("expected timeout")
+	}
+}
+
+func TestUnclaimedDescriptorExpiresWithoutAnotherRequest(t *testing.T) {
+	r, err := ListenFD(filepath.Join(t.TempDir(), "tun.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	fd, err := unix.Dup(int(wr.Fd()))
+	_ = wr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	ok := r.holdEarlyLocked("orphan", fd, 10*time.Millisecond)
+	r.mu.Unlock()
+	if !ok {
+		t.Fatal("early descriptor refused")
+	}
+	_ = rd.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := rd.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("orphan not released: %v", err)
 	}
 }

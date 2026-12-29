@@ -100,7 +100,9 @@ func ApplyUpdate(cfg config.Config, dir string) (resultErr error) {
 	}
 	writeState("verifying", "正在验证更新包")
 	defer func() {
-		if resultErr != nil {
+		if errors.Is(resultErr, errFnosCancelled) {
+			writeState("cancelled", resultErr.Error())
+		} else if resultErr != nil {
 			writeState("failed", resultErr.Error())
 		}
 		_ = os.RemoveAll(realDir)
@@ -124,6 +126,13 @@ func ApplyUpdate(cfg config.Config, dir string) (resultErr error) {
 		defer cancel()
 		client := newFnosUpgradeClient(fnosCenterSocket, cfg.Paths.Socket)
 		defer client.http.CloseIdleConnections()
+		client.confirm = func(ctx context.Context, version, fp string) error {
+			if err := waitFnosConfirmation(ctx, cfg.Paths.StateDir, version, fp, 3*time.Minute); err != nil {
+				return err
+			}
+			writeState("installing", "已确认本次安装，正在复核飞牛指纹")
+			return nil
+		}
 		if err := client.upgrade(ctx, fpk, next, func(id string) {
 			taskID = id
 			writeState("installing", "正在等待飞牛升级任务与服务就绪")
@@ -143,6 +152,28 @@ func ApplyUpdate(cfg config.Config, dir string) (resultErr error) {
 	if err != nil || !strings.Contains(string(unit), "path="+exe+" ;") || !strings.Contains(string(unit), cfg.SourceFile) {
 		return errors.New("systemd service does not match the current executable and configuration")
 	}
+	control := func(ctx context.Context, action string) error {
+		return exec.CommandContext(ctx, "systemctl", action, "nknguard.service").Run()
+	}
+	healthy := func() bool {
+		conn, err := net.DialTimeout("unix", cfg.Paths.Socket, time.Second)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		status, err := NewClient(cfg.Paths.Socket).Status()
+		return err == nil && strings.TrimPrefix(status.Version, "v") == strings.TrimPrefix(next, "v")
+	}
+	err = replaceService(ctx, exe, payload, control, healthy, 30*time.Second, func() {
+		writeState("installing", "正在更新服务，配对和配置保持不变")
+	})
+	if err == nil {
+		writeState("complete", "已更新到 "+next+"；上一版程序保留为 .previous")
+	}
+	return err
+}
+
+func replaceService(ctx context.Context, exe, payload string, control func(context.Context, string) error, healthy func() bool, wait time.Duration, installing func()) error {
 	// Keep the replacement on the executable's filesystem for atomic rename.
 	replacement := exe + ".update"
 	if err := copyUpdateFile(payload, replacement); err != nil {
@@ -159,16 +190,27 @@ func ApplyUpdate(cfg config.Config, dir string) (resultErr error) {
 	if err := os.Rename(backup+".new", backup); err != nil {
 		return err
 	}
-	writeState("installing", "正在更新服务，配对和配置保持不变")
-	if err := exec.CommandContext(ctx, "systemctl", "stop", "nknguard.service").Run(); err != nil {
+	installing()
+	if err := control(ctx, "stop"); err != nil {
+		// systemctl can time out after the stop job has already been queued.
+		restore, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if restart := control(restore, "start"); restart != nil {
+			return fmt.Errorf("stop failed (%v), original service restart failed: %w", err, restart)
+		}
 		return fmt.Errorf("stop service: %w", err)
 	}
 	rollback := func(cause error) error {
-		_ = exec.CommandContext(ctx, "systemctl", "stop", "nknguard.service").Run()
+		// A timed-out start must not also disable rollback.
+		stop, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = control(stop, "stop")
+		cancel()
 		if err := os.Rename(backup, exe); err != nil {
 			return fmt.Errorf("update failed (%v); restore previous binary: %w", cause, err)
 		}
-		if err := exec.CommandContext(ctx, "systemctl", "start", "nknguard.service").Run(); err != nil {
+		restore, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := control(restore, "start"); err != nil {
 			return fmt.Errorf("previous binary restored but restart failed: %w", err)
 		}
 		return fmt.Errorf("已恢复上一版：%w", cause)
@@ -176,23 +218,21 @@ func ApplyUpdate(cfg config.Config, dir string) (resultErr error) {
 	if err := os.Rename(replacement, exe); err != nil {
 		return rollback(err)
 	}
-	if err := exec.CommandContext(ctx, "systemctl", "start", "nknguard.service").Run(); err != nil {
+	if err := control(ctx, "start"); err != nil {
 		return rollback(err)
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("unix", cfg.Paths.Socket, time.Second)
-		if err == nil {
-			_ = conn.Close()
-			status, e := NewClient(cfg.Paths.Socket).Status()
-			if e == nil && strings.TrimPrefix(status.Version, "v") == strings.TrimPrefix(next, "v") {
-				writeState("complete", "已更新到 "+next+"；上一版程序保留为 .previous")
-				return nil
-			}
+	deadline, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for {
+		if healthy() {
+			return nil
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-deadline.Done():
+			return rollback(fmt.Errorf("new service did not become healthy within %s: %w", wait, deadline.Err()))
+		case <-time.After(time.Second):
+		}
 	}
-	return rollback(errors.New("new service did not become healthy within 30 seconds"))
 }
 
 func copyUpdateFile(source, target string) error {

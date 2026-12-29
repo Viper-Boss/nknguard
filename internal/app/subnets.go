@@ -2,11 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/Viper-Boss/nknguard/internal/state"
-	"github.com/Viper-Boss/nknguard/pkg/mesh"
-	"github.com/Viper-Boss/nknguard/pkg/wireguard"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -14,6 +13,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Viper-Boss/nknguard/internal/state"
+	"github.com/Viper-Boss/nknguard/pkg/mesh"
+	"github.com/Viper-Boss/nknguard/pkg/wireguard"
 )
 
 type subnetPolicy interface {
@@ -66,6 +69,9 @@ type subnetDevice struct {
 	ID, Name, IP string
 	Selected     bool
 	Routes       []string
+	// ClientRoutes only contains effective grants, reduced to non-overlapping
+	// prefixes that can be pasted into a client without broadening access.
+	ClientRoutes []string `json:"client_routes,omitempty"`
 }
 
 // subnetAccess is one device's choice in a request. Routes left out means all
@@ -75,11 +81,73 @@ type subnetAccess struct {
 	Routes *[]string `json:"routes"`
 }
 type subnetStatus struct {
+	Revision  string         `json:"revision,omitempty"`
 	Devices   []subnetDevice `json:"devices"`
 	Supported bool           `json:"supported"`
 	Active    bool           `json:"active"`
 	Routes    []string       `json:"routes"`
 	Error     string         `json:"error,omitempty"`
+}
+
+// The NAS can grant both a network and a host in it. Clients reject overlaps.
+// Drop only descendants of an explicit grant to this same device. Never join
+// adjacent ranges or depend on another device's broader permission.
+func (g *subnetGateway) clientPrefixes(routes []string) []string {
+	validated, err := wireguard.ValidateSharedSubnets(routes, g.overlay)
+	if err != nil {
+		return nil
+	}
+	var prefixes []netip.Prefix
+	for _, value := range validated {
+		if !slices.Contains(g.routes, value) {
+			return nil
+		}
+		prefixes = append(prefixes, netip.MustParsePrefix(value))
+	}
+	return slices.DeleteFunc(validated, func(route string) bool {
+		p := netip.MustParsePrefix(route)
+		for _, other := range prefixes {
+			if other.Bits() < p.Bits() && other.Contains(p.Addr()) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// clientRoutes is called after the controller authenticates the sender. Do
+// not call back into the controller or delay its reply behind firewall I/O.
+// A successful empty result is distinct from a temporarily unknown policy.
+func (g *subnetGateway) clientRoutes(deviceID, virtualIP, wireguardKey string) ([]string, bool) {
+	if g == nil || !g.mu.TryLock() {
+		return nil, false
+	}
+	defer g.mu.Unlock()
+	if !g.active {
+		if g.failures != 0 || g.lastError != "" || len(g.routes) != 0 {
+			return nil, false
+		}
+		return []string{}, true
+	}
+	for _, grant := range g.grants {
+		if grant.DeviceID == deviceID && grant.IP == virtualIP && grant.Key == wireguardKey &&
+			deviceID != "" && virtualIP != "" && wireguardKey != "" {
+			routes := g.clientPrefixes(grant.Routes)
+			return routes, len(routes) > 0
+		}
+	}
+	return []string{}, true
+}
+
+var errStaleSubnets = errors.New("子网或设备授权已变更，请重新读取后再应用")
+
+// Compare the same snapshot the editor used, including the private pin for
+// each eligible device. Names, counters and connection activity don't affect
+// the policy. Only the digest leaves the gateway.
+func (g *subnetGateway) revision(eligible map[string]wireguard.SubnetGrant) string {
+	state, _ := json.Marshal([]any{g.network, g.device, g.active, g.routes, g.grants, eligible})
+	sum := sha256.Sum256(state)
+	return hex.EncodeToString(sum[:])
 }
 
 // restore opens the saved policy. The monitor repeats it until it succeeds:
@@ -178,7 +246,11 @@ func (g *subnetGateway) choices() ([]subnetDevice, map[string]wireguard.SubnetGr
 		} else {
 			p.IP = ""
 		}
-		list = append(list, subnetDevice{ID: id, Name: labels[id], IP: p.IP, Selected: len(selected[id]) > 0, Routes: selected[id]})
+		device := subnetDevice{ID: id, Name: labels[id], IP: p.IP, Selected: len(selected[id]) > 0, Routes: selected[id]}
+		if g.active && p.IP != "" && device.Selected {
+			device.ClientRoutes = g.clientPrefixes(device.Routes)
+		}
+		list = append(list, device)
 	}
 	return list, allowed
 }
@@ -188,22 +260,32 @@ func (g *subnetGateway) status() subnetStatus {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	devices, _ := g.choices()
-	return subnetStatus{Devices: devices, Supported: true, Active: g.active, Routes: g.routes, Error: g.lastError}
+	devices, eligible := g.choices()
+	if eligible == nil {
+		return subnetStatus{Error: "无法核对当前网络的设备授权，请稍后重新读取"}
+	}
+	return subnetStatus{Revision: g.revision(eligible), Devices: devices, Supported: true, Active: g.active, Routes: g.routes, Error: g.lastError}
 }
 func (g *subnetGateway) save(ctx context.Context, routes []string, access []subnetAccess) error {
+	return g.saveAtRevision(ctx, routes, access, nil)
+}
+
+func (g *subnetGateway) saveAtRevision(ctx context.Context, routes []string, access []subnetAccess, expected *string) error {
 	routes, err := wireguard.ValidateSharedSubnets(routes, g.overlay)
 	if err != nil {
 		return err
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	_, allowed := g.choices()
+	if expected != nil && (allowed == nil || *expected != g.revision(allowed)) {
+		return errStaleSubnets
+	}
 	var grants []wireguard.SubnetGrant
 	if len(routes) > 0 {
 		if len(access) == 0 || len(access) > 64 {
 			return errors.New("请明确选择允许访问的设备")
 		}
-		_, allowed := g.choices()
 		for _, choice := range access {
 			p, ok := allowed[choice.Device]
 			if !ok {
@@ -379,12 +461,17 @@ func (d *Daemon) registerSubnetRoutes(mux *http.ServeMux) {
 			return
 		}
 		var req struct {
-			Devices []string
-			Grants  []subnetAccess `json:"grants"`
-			Routes  *string        `json:"routes"`
+			Revision string `json:"revision"`
+			Devices  []string
+			Grants   []subnetAccess `json:"grants"`
+			Routes   *string        `json:"routes"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req); err != nil || req.Routes == nil {
 			http.Error(w, "请提交需要共享的子网", http.StatusBadRequest)
+			return
+		}
+		if req.Revision == "" {
+			http.Error(w, "此页面缺少子网版本，请刷新网页后重试", http.StatusPreconditionRequired)
 			return
 		}
 		if req.Grants == nil {
@@ -395,8 +482,12 @@ func (d *Daemon) registerSubnetRoutes(mux *http.ServeMux) {
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		d.Pairing.mu.Lock()
-		err := d.subnets.save(ctx, wireguard.SubnetFields(*req.Routes), req.Grants)
+		err := d.subnets.saveAtRevision(ctx, wireguard.SubnetFields(*req.Routes), req.Grants, &req.Revision)
 		d.Pairing.mu.Unlock()
+		if errors.Is(err, errStaleSubnets) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

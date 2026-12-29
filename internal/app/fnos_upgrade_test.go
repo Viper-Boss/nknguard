@@ -3,18 +3,22 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestFnosUpgradeRequiresNativeTaskAndActualVersion(t *testing.T) {
-	for _, scenario := range []string{"success", "noop-old-version", "wrong-app", "wizard", "missing-code", "failed-task"} {
+	for _, scenario := range []string{"success", "noop-old-version", "wrong-app", "wizard", "missing-code", "failed-task", "verified", "unsigned", "invalid", "unavailable", "changed", "cancelled", "bad-fingerprint", "native-expired", "submission-expired", "null-verification"} {
 		t.Run(scenario, func(t *testing.T) {
 			submissions := 0
 			recorded := ""
+			fingerprint := strings.Repeat("ab", 32)
+			inspections, confirmations, polls := 0, 0, 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&req)
@@ -23,18 +27,37 @@ func TestFnosUpgradeRequiresNativeTaskAndActualVersion(t *testing.T) {
 				switch r.URL.Path {
 				case "/rpc/v1/update/info":
 					if len(req) == 0 {
-						if scenario == "missing-code" {
-							w.Write([]byte(`{"data":{}}`))
-							return
-						}
-						code = 10030
-						break
+						t.Error("unexpected empty probe")
 					}
-					data = map[string]any{"wizardInfo": map[string]any{"installedVolumeID": 1, "hasWizard": scenario == "wizard"}}
+					inspections++
+					meta := map[string]any{"wizardInfo": map[string]any{"installedVolumeID": 1, "hasWizard": scenario == "wizard"}}
+					v := fnosPackageVerification{Status: "unsigned", Reason: "signature_missing", Fingerprint: fingerprint, RequiresConfirmation: true}
+					switch scenario {
+					case "verified":
+						meta["packageVerification"] = fnosPackageVerification{Status: "verified"}
+					case "null-verification":
+						meta["packageVerification"] = nil
+					case "invalid", "unavailable":
+						v.Status = scenario
+						meta["packageVerification"] = v
+					case "bad-fingerprint":
+						v.Fingerprint = ""
+						meta["packageVerification"] = v
+					case "unsigned", "changed", "cancelled", "native-expired", "submission-expired":
+						if inspections > 1 && scenario == "changed" {
+							v.Fingerprint = strings.Repeat("cd", 32)
+						}
+						meta["packageVerification"] = v
+					}
+					data = meta
 				case "/rpc/v1/download/task":
 					data = map[string]any{"downloadTaskId": "download-1"}
 				case "/rpc/v1/download/status":
 					name := "nknguard"
+					if scenario == "missing-code" {
+						w.Write([]byte(`{"data":{}}`))
+						return
+					}
 					if scenario == "wrong-app" {
 						name = "different-app"
 					}
@@ -48,8 +71,22 @@ func TestFnosUpgradeRequiresNativeTaskAndActualVersion(t *testing.T) {
 					if sys["installVolumeID"] != float64(1) || sys["dataVolumeId"] != float64(1) {
 						t.Error("existing volume not preserved")
 					}
+					if scenario == "unsigned" || scenario == "native-expired" || scenario == "submission-expired" {
+						if sys["signatureConfirmation"] != fingerprint || inspections != 2 {
+							t.Error("missing rechecked confirmation")
+						}
+					} else if _, ok := sys["signatureConfirmation"]; ok {
+						t.Error("unnecessary confirmation")
+					}
+					if scenario == "submission-expired" {
+						code = 10900
+					}
 					data = map[string]any{"taskId": "upgrade-1"}
 				case "/rpc/v1/common/status":
+					polls++
+					if scenario == "native-expired" {
+						code = 10900
+					}
 					status := 2
 					if scenario == "failed-task" {
 						status = 3
@@ -76,17 +113,36 @@ func TestFnosUpgradeRequiresNativeTaskAndActualVersion(t *testing.T) {
 					return "v0.2.22", nil
 				}}
 			defer c.http.CloseIdleConnections()
+			c.confirm = func(ctx context.Context, version, fp string) error {
+				confirmations++
+				if version != "v0.2.22" || fp != fingerprint {
+					t.Error("wrong prompt")
+				}
+				if scenario == "cancelled" {
+					return errFnosCancelled
+				}
+				return nil
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 			defer cancel()
 			err := c.upgrade(ctx, "/private/verified.fpk", "v0.2.22", func(id string) { recorded = id })
-			if scenario == "success" {
+			if (scenario == "submission-expired" || scenario == "native-expired") && (!errors.Is(err, errConfirmationExpired) || polls > 1 || submissions != 1) {
+				t.Fatal("verification failure was retried or misclassified", err)
+			}
+			if scenario == "unsigned" && confirmations != 1 {
+				t.Fatal("expected one explicit confirmation")
+			}
+			if (scenario == "success" || scenario == "verified") && confirmations != 0 {
+				t.Fatal("unexpected confirmation")
+			}
+			if scenario == "success" || scenario == "verified" || scenario == "unsigned" {
 				if err != nil || submissions != 1 || recorded != "upgrade-1" {
 					t.Fatalf("upgrade failed: %v %d %s", err, submissions, recorded)
 				}
 			} else if err == nil {
 				t.Fatal("unverified upgrade reported success")
 			}
-			if (scenario == "wrong-app" || scenario == "wizard" || scenario == "missing-code") && submissions != 0 {
+			if (scenario != "success" && scenario != "verified" && scenario != "unsigned" && scenario != "failed-task" && scenario != "noop-old-version" && scenario != "native-expired" && scenario != "submission-expired") && submissions != 0 {
 				t.Fatal("unsafe package was submitted")
 			}
 		})

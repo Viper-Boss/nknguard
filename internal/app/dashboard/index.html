@@ -11,6 +11,8 @@
   <link rel="stylesheet" href="/security.css">
   <link rel="stylesheet" href="/network-animation.css">
   <link rel="stylesheet" href="/shell.css">
+  <link rel="stylesheet" href="/rotation.css">
+  <link rel="stylesheet" href="/connections.css">
   <link rel="stylesheet" href="/nat-gauge.css">
   <link rel="stylesheet" href="/support.css">
   <script src="/session.js" defer></script>
@@ -32,7 +34,7 @@
         <button class="nav-item" data-view="devices"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#icon-devices"/></svg></span> 设备</button>
         <button class="nav-item" data-view="pairing"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#icon-pair"/></svg></span> 配对与授权</button>
         <button class="nav-item" data-view="paths"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#icon-paths"/></svg></span> 链路</button>
-        <button class="nav-item" data-view="subnets"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#icon-paths"/></svg></span> 子网路由</button>
+        <button class="nav-item" data-view="subnets"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="5" rx="1.3"/><rect x="2.5" y="16" width="6" height="5" rx="1.3"/><rect x="15.5" y="16" width="6" height="5" rx="1.3"/><path d="M12 7.5V12M5.5 16v-4h13v4"/></svg></span> 子网路由</button>
         <button class="nav-item" data-view="logs"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#icon-logs"/></svg></span> 日志</button>
         <button class="nav-item" data-view="security"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#icon-shield"/></svg></span> 安全设置</button>
         <button class="nav-item" data-view="updates"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 8M20 3v7h-7M12 8v8m-3-3 3 3 3-3"/></svg></span> 系统更新</button>
@@ -143,7 +145,7 @@
       </dl>
 
       <div class="net-usage-actions"><span id="network-usage-message" role="status">正在读取统计…</span><button class="secondary-button" id="refresh-usage">刷新统计</button></div>
-      <p class="net-card__note">共享 Topic 中的近期活跃身份数。统计窗口以订阅与续期策略为准，不代表实时在线数。横杠表示该项暂未读取成功。</p>
+      <p class="net-card__note">近期活跃身份数不代表实时在线数，横杠表示暂无数据。<br><span id="relay-evidence">等待中继统计</span></p>
     </div>
   </article>
 <article class="net-card mesh-card" data-state="offline">
@@ -207,7 +209,7 @@
         </div>
       </dl>
 
-      <p class="net-card__note">动画为局部拓扑示意，节点的明暗与漂移都是装饰，不代表全网规模或真实地理位置。黄色信号演示备用发现。发现邻居是已连接且支持记录交换或加密副本的节点，数字均来自本机。</p>
+      <p class="net-card__note" id="dht-evidence">等待本机发现状态</p>
     </div>
   </article>
   </div>
@@ -220,34 +222,82 @@
 
       <section id="pairing" class="view"><div class="section-head"><div><h2>配对与授权</h2><p>现场扫码、核对验证码，再由 NAS 主人批准</p></div><span class="pill good"><i></i>设备级授权</span></div><div class="pair-grid"><section class="panel invite-panel"><div class="panel-head"><div><h3>添加新设备</h3><p>二维码五分钟有效，仅能发起申请</p></div><span class="connection-symbol">◎</span></div><div class="qr-wrap" id="qr-wrap"><div class="qr-placeholder">点击下方按钮生成<br>一次性配对二维码</div></div><div class="invite-expiry" id="invite-expiry">二维码不包含入网密钥</div><div class="invite-link-box" id="invite-link-box" hidden><small>配对链接（与二维码内容相同；可复制给 Windows / Linux 客户端，或在手机上直接打开）</small><code id="invite-link"></code></div><button id="new-invite" class="primary-button">生成配对二维码</button> <button id="copy-invite" class="secondary-button" disabled>复制配对链接</button><p class="pair-note">点二维码可放大，也可保存完整图片后在客户端选择“从相册识别”。扫码后，请在手机或电脑上核对同一个六位验证码。只有你在本页面批准，设备才会获得连接权限。</p></section><section class="panel approvals-panel"><div class="panel-head"><div><h3>待批准申请</h3><p>确认设备名和验证码一致后再批准</p></div><span id="pending-count" class="count-chip">0</span></div><div id="pending-list" class="pending-list"><div class="empty">暂无配对申请</div></div><div class="approved-head"><h3>已授权设备</h3><p>撤销后，该设备将无法再次连接 NAS</p></div><div id="approved-list" class="approved-list"><div class="empty">暂无已授权设备</div></div></section></div></section>
 
-      <section id="paths" class="view"><div class="section-head"><div><h2>链路状态</h2><p>依据真实握手和端点判断，不把“已配置”当作“已连接”</p></div></div><div class="content-grid path-grid"><section class="panel"><h3>本机信息</h3><dl class="detail-list"><div><dt>设备名称</dt><dd id="detail-name">—</dd></div><div><dt>设备 ID</dt><dd id="detail-id">—</dd></div><div><dt>虚拟 IP</dt><dd id="detail-ip">—</dd></div><div><dt>NKN 地址</dt><dd id="detail-nkn">—</dd></div><div><dt>运行时间</dt><dd id="detail-uptime">—</dd></div></dl></section><section class="panel"><h3>传输层</h3><dl class="detail-list"><div><dt>WireGuard</dt><dd id="detail-wg">—</dd></div><div><dt>监听端口</dt><dd id="detail-port">—</dd></div><div><dt>NAT 映射行为</dt><dd id="detail-nat">—</dd></div><div><dt>直连成功</dt><dd id="detail-punch">—</dd></div><div><dt>UPnP / NAT-PMP</dt><dd id="detail-router-mapping">等待检测</dd></div><div><dt>映射端点</dt><dd id="detail-router-endpoint">—</dd></div><div><dt>回退次数</dt><dd id="detail-fallback">—</dd></div></dl></section></div><section class="panel path-explain"><h3>连接过程</h3><div class="steps"><div><span>01</span><strong>读取上次链路</strong><p>客户端先尝试缓存的对端端点。</p></div><div><span>02</span><strong>同步获取信标</strong><p>通过 NKN 请求最新候选地址与身份记录。</p></div><div><span>03</span><strong>WireGuard 握手</strong><p>直连成功后，数据不经过 NKN。</p></div><div><span>04</span><strong>必要时中继</strong><p>受限 NAT 下以 NKN 会话承载 WireGuard 密文。</p></div></div></section></section>
+      <section id="paths" class="view"><div class="section-head"><div><h2>链路状态</h2><p>依据真实握手和端点判断，不把“已配置”当作“已连接”</p></div></div>
+        <section class="panel peer-health">
+          <div class="panel-head">
+            <div><h3>连接诊断</h3><p>从 NAS 收到请求起计时。首次握手耗时包含路径探测时间。</p></div>
+            <a href="/api/diagnostics" download="nknguard-diagnostics.tar.gz" class="secondary-button summary-download">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+              </svg>
+              导出脱敏诊断
+            </a>
+          </div>
+          <div id="peer-health-list" class="peer-health-list"><div class="empty">正在读取连接状态…</div></div>
+          <p class="summary-note">诊断包仅含状态、耗时和错误统计，已移除地址、设备标识及原始日志。</p>
+        </section>
+        <div class="content-grid path-grid"><section class="panel"><h3>本机信息</h3><dl class="detail-list"><div><dt>设备名称</dt><dd id="detail-name">—</dd></div><div><dt>设备 ID</dt><dd id="detail-id">—</dd></div><div><dt>虚拟 IP</dt><dd id="detail-ip">—</dd></div><div><dt>NKN 地址</dt><dd id="detail-nkn">—</dd></div><div><dt>运行时间</dt><dd id="detail-uptime">—</dd></div></dl></section><section class="panel"><h3>传输层</h3><dl class="detail-list"><div><dt>WireGuard</dt><dd id="detail-wg">—</dd></div><div><dt>监听端口</dt><dd id="detail-port">—</dd></div><div><dt>NAT 映射行为</dt><dd id="detail-nat">—</dd></div><div><dt>直连成功</dt><dd id="detail-punch">—</dd></div><div><dt>UPnP / NAT-PMP</dt><dd id="detail-router-mapping">等待检测</dd></div><div><dt>映射端点</dt><dd id="detail-router-endpoint">—</dd></div><div><dt>回退次数</dt><dd id="detail-fallback">—</dd></div></dl></section></div><section class="panel path-explain"><h3>连接过程</h3><div class="steps"><div><span>01</span><strong>读取上次链路</strong><p>客户端先尝试缓存的对端端点。</p></div><div><span>02</span><strong>同步获取信标</strong><p>通过 NKN 请求最新候选地址与身份记录。</p></div><div><span>03</span><strong>WireGuard 握手</strong><p>直连成功后，数据不经过 NKN。</p></div><div><span>04</span><strong>必要时中继</strong><p>受限 NAT 下以 NKN 会话承载 WireGuard 密文。</p></div></div></section></section>
 
       <section id="subnets" class="view">
-        <div class="section-head"><div><h2>子网路由</h2><p>让已配对的设备通过 NAS 访问家里的其他设备</p></div><span id="subnet-state" class="pill neutral">正在读取</span></div>
-        <section class="panel password-panel">
-          <h3>共享的局域网</h3>
-          <p>每行填写一个 NAS 直连的私有 IPv4 网段。只共享一台设备时可填写它的 IP 加 /32。</p>
-          <form id="subnet-form">
-            <label for="subnet-routes">共享范围</label>
-            <textarea id="subnet-routes" placeholder="192.168.120.0/24" rows="4" maxlength="512" spellcheck="false" disabled></textarea>
-            <fieldset class="subnet-access"><legend>按设备授权网段</legend><div id="subnet-devices"></div></fieldset>
+        <div class="section-head">
+          <div><h2>局域网共享</h2><p>让已配对的设备通过 NAS 访问家里的其他设备</p></div>
+          <div class="subnet-toolbar">
+            <span id="subnet-state" class="pill neutral">正在读取</span>
+            <button type="button" id="subnet-refresh" class="secondary-button">重新读取</button>
+          </div>
+        </div>
+        <form id="subnet-form">
+          <section class="panel subnet-scope">
+            <div class="subnet-heading"><h3><label for="subnet-routes">共享范围</label></h3><span id="subnet-count"></span></div>
+            <p id="subnet-help">每行填写一个 NAS 直连的私有 IPv4 网段，最多 8 条。</p>
+            <textarea id="subnet-routes" placeholder="192.168.120.0/24" rows="4" maxlength="512" spellcheck="false" aria-describedby="subnet-help" disabled></textarea>
+            <div class="subnet-example"><span>整个局域网</span><code>192.168.120.0/24</code></div>
+            <div class="subnet-example"><span>单台打印机</span><code>192.168.120.15/32</code></div>
+            <p>两种范围可以同时填写，再分别授权给电脑和手机。更换设备密钥或隧道地址前，请先取消该设备的子网授权。</p>
+          </section>
+          <section class="panel subnet-access">
+            <div class="subnet-heading"><h3>设备授权</h3><span id="subnet-effective"></span></div>
+            <p>勾选后点击“应用更改”。复制的路由仅含这台设备已生效的范围，可粘贴到客户端的子网设置中。</p>
+            <fieldset id="subnet-devices" aria-label="按设备授权网段" disabled></fieldset>
+          </section>
+          <section class="panel subnet-actions">
+            <div class="subnet-heading"><h3 id="subnet-changes">读取授权中</h3></div>
             <div class="button-row">
-              <button type="submit" class="primary-button" id="subnet-save" disabled>应用共享范围</button>
+              <button type="submit" class="primary-button" id="subnet-save" disabled>应用更改</button>
               <button type="button" class="secondary-button" id="subnet-disable" disabled>关闭转发</button>
             </div>
             <p id="subnet-result" role="status"></p>
-          </form>
-          <p>先填写共享范围，再为每台设备勾选可以访问的网段。范围可以互相包含，例如给电脑整个网段，只给手机其中一台打印机。客户端需添加自己获准的网段后重新连接。更换密钥或隧道地址前请先取消授权。访问计数及授权变更可在日志中查看。</p>
-        </section>
+          </section>
+        </form>
       </section>
       <section id="logs" class="view"><div class="section-head"><div><h2>运行日志</h2><p>仅保留最近 2000 行内存日志（每行最多 4 KB），退出清空，不持续写入硬盘</p></div><button class="secondary-button" id="refresh-logs">刷新日志</button></div><section class="panel log-panel"><pre id="log-lines">正在读取日志…</pre></section></section>
 
-      <section id="security" class="view"><div class="section-head"><div><h2>安全设置</h2><p>管理密码由你设置，服务端只保存加盐后的哈希</p></div></div><section class="panel password-panel"><h3>管理员账号</h3><p>修改用户名或密码后，需要重新登录。只修改用户名时，新密码留空即可。</p><form id="password-form"><label>管理员用户名<input id="account-username" name="username" autocomplete="username" minlength="3" maxlength="32" required></label><label>当前密码<input id="current-password" type="password" autocomplete="current-password" required></label><label>新密码<input id="new-password" type="password" autocomplete="new-password" minlength="12" placeholder="至少 12 个字符；留空则保持当前密码"></label><label>确认新密码<input id="confirm-password" type="password" autocomplete="new-password" minlength="12" placeholder="再次输入新密码"></label><button class="primary-button" type="submit">保存账号设置</button><span id="password-message" role="status"></span></form></section><section class="panel password-panel"><h3>轮换网络加入凭据</h3>
-<p>先撤销不再信任的设备，再确认所有保留设备均已升级。轮换会短暂断开隧道、注销管理会话并使旧配对码失效。支持轮换的客户端下次连接时可领取新凭据。旧版需重新配对。</p>
-<form id="rotate-form"><label>当前管理密码<input id="rotate-password" type="password" autocomplete="current-password" required></label>
-<button type="submit" class="secondary-button">轮换加入凭据</button><span id="rotate-result" role="status"></span></form></section>
-<section class="panel usage-settings"><h3>隐私与统计</h3><p>开启时每天向 NKN 链提交最多 3 个零手续费订阅，公开一个独立派生的匿名公钥，不含设备名、配对、文件或流量信息。提交时 NKN 节点能看到连接 IP。关闭后不再提交，已有订阅自然到期；人数仍可查看，连接与更新不受影响。</p><label class="update-preference"><input type="checkbox" id="usage-enabled" disabled> 参与匿名使用人数统计</label><span id="usage-switch-message" role="status"></span></section></section>
-      <section id="updates" class="view"><div class="section-head"><div><h2>系统更新</h2><p>自动下载，确认后安装，保留设备身份与配对</p></div><span class="pill neutral" id="update-version">正在读取版本…</span></div><section class="panel"><div class="panel-head"><div><h3>GitHub 发布版本</h3><p>后台检查正式版，自动下载并验签；点击后才安装</p></div><button class="primary-button" id="check-update">检查更新</button></div><div class="update-ready-card"><div><span class="pill neutral" id="download-state">等待检查</span><h3 id="download-version">更新准备</h3><p id="download-message">后台下载完成后，可直接点击更新。</p></div><progress id="update-progress" max="100" value="0" hidden aria-label="更新下载进度"></progress><div class="update-actions"><button class="primary-button" id="apply-update" disabled>立即更新</button><button class="secondary-button" id="download-update">下载 / 重试</button></div></div><label class="update-preference"><input type="checkbox" id="auto-download" checked> 自动下载正式版更新包</label><p><a class="text-button" href="https://github.com/Viper-Boss/nknguard/releases" target="_blank" rel="noopener noreferrer">前往发布页下载安装包 ↗</a></p></section><section class="panel password-panel"><h3>上传安装包更新</h3><p>选择发布页中的 NAS-Update 更新包（.zip），架构必须与上方显示一致。更新包经过发布签名和完整性检查后才会安装；独立服务启动失败会恢复上一版。</p><div class="package-picker"><input id="update-file" type="file" accept=".zip,application/zip" hidden><button id="choose-update" type="button" class="primary-button">选择安装包</button><span id="update-filename">尚未选择更新包</span></div><button class="primary-button" id="upload-update">上传并更新</button><p id="update-message" role="status" aria-live="polite">更新会短暂重启服务，配置和配对会保留。</p></section></section>
+      <section id="security" class="view"><div class="section-head"><div><h2>安全设置</h2><p>管理密码由你设置，服务端只保存加盐后的哈希</p></div></div><section class="panel password-panel"><h3>管理员账号</h3><p>修改用户名或密码后，需要重新登录。只修改用户名时，新密码留空即可。</p><form id="password-form"><label>管理员用户名<input id="account-username" name="username" autocomplete="username" minlength="3" maxlength="32" required></label><label>当前密码<input id="current-password" type="password" autocomplete="current-password" required></label><label>新密码<input id="new-password" type="password" autocomplete="new-password" minlength="12" placeholder="至少 12 个字符；留空则保持当前密码"></label><label>确认新密码<input id="confirm-password" type="password" autocomplete="new-password" minlength="12" placeholder="再次输入新密码"></label><button class="primary-button" type="submit">保存账号设置</button><span id="password-message" role="status"></span></form></section>
+        <section class="panel password-panel rotation-panel" aria-labelledby="rotation-title">
+          <div class="rotation-heading">
+            <h3 id="rotation-title">轮换网络加入凭据</h3>
+            <button type="button" class="secondary-button" id="rotation-refresh">刷新进度</button>
+          </div>
+          <p>先在「配对与授权」撤销不再信任的设备，再升级保留的客户端。轮换只更换入网凭据，保留授权和管理密码。隧道会断开，管理会话、旧配对码和待审批申请会失效。</p>
+          <div class="rotation-scope">
+            <b id="rotation-summary" role="status">正在核对授权设备…</b>
+            <span id="rotation-details"></span>
+            <ul id="rotation-members" aria-label="逐台核对凭据"></ul>
+          </div>
+          <p id="rotation-note" role="status"></p>
+          <form id="rotate-form">
+            <label>当前管理密码<input id="rotate-password" type="password" autocomplete="current-password" disabled required></label>
+            <button type="submit" id="rotation-submit" class="secondary-button" disabled>轮换加入凭据</button>
+            <span id="rotate-result" role="status"></span>
+          </form>
+        </section>
+<section class="panel usage-settings"><h3>隐私与统计</h3><p>本机自动参与匿名活跃统计。每天向 NKN 链提交最多 3 个零手续费订阅，公开独立派生的统计公钥。统计不含设备名、配对、文件或流量信息。提交时 NKN 节点能看到连接 IP。</p></section></section>
+      <section id="updates" class="view"><div class="section-head"><div><h2>系统更新</h2><p>自动下载，确认后安装，保留设备身份与配对</p></div><span class="pill neutral" id="update-version">正在读取版本…</span></div><section class="panel"><div class="panel-head"><div><h3>GitHub 发布版本</h3><p>后台检查正式版，自动下载并验签；点击后才安装</p></div><button class="primary-button" id="check-update">检查更新</button></div><div class="update-ready-card"><div><span class="pill neutral" id="download-state">等待检查</span><h3 id="download-version">更新准备</h3><p id="download-message">后台下载完成后，可直接点击更新。</p></div><div id="fnos-review" hidden role="region" aria-labelledby="fnos-review-title">
+<h3 id="fnos-review-title">确认安装第三方应用包</h3>
+<p>NKNGuard 发布签名和文件校验已通过。此包没有飞牛原生签名，将以管理员权限安装。请确认来源可信，安装会短暂中断连接。</p>
+<p>飞牛包指纹 <code id="fnos-fingerprint"></code></p>
+<div class="update-actions"><button type="button" class="primary-button" id="fnos-approve">确认安装此包</button><button type="button" class="secondary-button" id="fnos-cancel">取消更新</button></div>
+<p id="fnos-decision" role="status"></p></div><progress id="update-progress" max="100" value="0" hidden aria-label="更新下载进度"></progress><div class="update-actions"><button class="primary-button" id="apply-update" disabled>立即更新</button><button class="secondary-button" id="download-update">下载 / 重试</button></div></div><label class="update-preference"><input type="checkbox" id="auto-download" checked> 自动下载正式版更新包</label><p><a class="text-button" href="https://github.com/Viper-Boss/nknguard/releases" target="_blank" rel="noopener noreferrer">前往发布页下载安装包 ↗</a></p></section><section class="panel password-panel"><h3>上传安装包更新</h3><p>选择发布页中的 NAS-Update 更新包（.zip），架构必须与上方显示一致。更新包经过发布签名和完整性检查后才会安装；独立服务启动失败会恢复上一版。</p><div class="package-picker"><input id="update-file" type="file" accept=".zip,application/zip" hidden><button id="choose-update" type="button" class="primary-button">选择安装包</button><span id="update-filename">尚未选择更新包</span></div><button class="primary-button" id="upload-update">上传并更新</button><p id="update-message" role="status" aria-live="polite">更新会短暂重启服务，配置和配对会保留。</p></section></section>
       <section id="support" class="view support-page" aria-label="赞赏作者">
 <div class="support-hero"><span class="support-heart" aria-hidden="true">♡</span><h2>让连接更自由，<br>让更新继续发生。</h2><p>NKNGuard 的开发需要 AI 算力、测试设备和时间。如果它帮你连上了自己的 NAS，欢迎请作者喝杯咖啡，支持下一次更新。<strong>金额随意，心意就好。</strong></p></div>
 <div class="support-payment"><article class="panel"><h3>微信支付</h3><button class="support-image" data-support-image="/wechat.png" aria-label="放大微信收款码"><img src="/wechat.png" alt="作者的微信收款码" loading="lazy"></button><p class="support-caption">用微信扫一扫 · 点击图片可放大</p></article><article class="panel"><h3>支付宝</h3><button class="support-image" data-support-image="/alipay.png" aria-label="放大支付宝收款码"><img src="/alipay.png" alt="作者的支付宝收款码" loading="lazy"></button><p class="support-caption">用支付宝扫一扫 · 点击图片可放大</p></article></div>

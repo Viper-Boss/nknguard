@@ -172,7 +172,7 @@ class CoreProcess(
      * Sends one command and waits for its response. Never call this on the
      * main thread.
      */
-    fun call(cmd: String, args: JSONObject? = null, timeoutMillis: Long = 30_000): JSONObject {
+    fun call(cmd: String, args: JSONObject? = null, timeoutMillis: Long = 30_000, afterSend: (() -> Unit)? = null): JSONObject {
         val id = nextId.incrementAndGet()
         val waiter = Pending()
         pending[id] = waiter
@@ -192,12 +192,18 @@ class CoreProcess(
                 throw CoreException("无法联系 NKNGuard 核心：${error.message}")
             }
         }
-        if (!waiter.latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
+        try {
+            // FD handover runs immediately on the calling VPN thread, outside
+            // the writer lock. It must never queue behind a long app task.
+            afterSend?.invoke()
+            if (!waiter.latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                throw CoreException("NKNGuard 核心没有响应（$cmd）")
+            }
+            waiter.error?.let { throw CoreException(it) }
+            return waiter.result ?: JSONObject()
+        } finally {
             pending.remove(id)
-            throw CoreException("NKNGuard 核心没有响应（$cmd）")
         }
-        waiter.error?.let { throw CoreException(it) }
-        return waiter.result ?: JSONObject()
     }
 
     /** Asks the core to exit and makes sure it does. */
